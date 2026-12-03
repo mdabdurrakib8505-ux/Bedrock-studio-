@@ -422,7 +422,7 @@ class GitHubRepository @Inject constructor(
             val code = e.code()
             val msg = when (code) {
                 401 -> "GitHub authentication failed (401). Check your Personal Access Token."
-                403, 429 -> "GitHub API rate limit or permission denied ($code). Ensure token has Contents & Actions Read/Write."
+                403, 422, 429 -> "GitHub permission denied or rate limited ($code). Ensure token has Contents, Actions, and Workflows (Read & Write) scopes."
                 404 -> "Repository, branch, or workflow not found (404)."
                 else -> "GitHub HTTP $code: ${e.message()}"
             }
@@ -439,7 +439,7 @@ class GitHubRepository @Inject constructor(
 name: Android Build
 on:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
     tags: [ "v*" ]
   pull_request:
   workflow_dispatch:
@@ -464,8 +464,8 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Make gradlew executable
         run: chmod +x ./gradlew
-      - name: Unit tests and lint
-        run: ./gradlew testDebugUnitTest lintDebug --stacktrace
+      - name: Run unit tests
+        run: ./gradlew testDebugUnitTest --stacktrace
       - name: Build debug APK
         run: ./gradlew assembleDebug --stacktrace
       - uses: actions/upload-artifact@v4

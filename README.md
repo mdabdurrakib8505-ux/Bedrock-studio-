@@ -39,8 +39,9 @@ A mobile IDE for creating, editing, packaging, previewing, and versioning **Mine
 ## Creating a GitHub Personal Access Token
 1. On GitHub, go to **Settings → Developer settings → Personal access tokens → Fine-grained tokens**.
 2. Grant **Repository permissions**:
-   - **Contents**: Read and write (required for pull, push, commits, and `.github/workflows/build.yml`)
+   - **Contents**: Read and write (required for pull, push, and commits)
    - **Actions**: Read and write (required for triggering `workflow_dispatch`, polling runs, reading logs, and downloading APK artifacts)
+   - **Workflows**: Read and write (required by GitHub to create or update `.github/workflows/build.yml`)
    - **Metadata**: Read-only
 3. Paste the token in the **Git** tab inside Bedrock Studio.
 
@@ -54,8 +55,11 @@ To replace it with a custom build of Blockbench Web:
 
 ---
 
-## Building a Signed Release APK with GitHub Actions
-`.github/workflows/build.yml` runs unit tests, Android Lint, debug APK builds on every push/PR, and signed release APK + AAB builds on tags matching `v*`.
+## Building APK with GitHub Actions
+`.github/workflows/build.yml` runs unit tests and builds a debug APK artifact (`bedrock-studio-debug-apk`) on every push to `main`/`master`, pull request, or manual `workflow_dispatch` run, plus signed release APK + AAB builds on tags matching `v*`.
+
+> **Workflow not appearing in GitHub Actions?**  
+> GitHub requires the `workflow` OAuth scope (or **Workflows: Read & write** PAT permission) to push files inside `.github/workflows/`, and hidden folders starting with `.` are often skipped by web uploads or restricted OAuth tokens. If **Android Build** does not appear in your repo's **Actions** tab, check that `.github/workflows/build.yml` exists on your repository's **default branch** (`main` or `master`), or push via `git` / create `.github/workflows/build.yml` directly in GitHub's **Actions** tab using the contents from `/.github/workflows/build.yml`.
 
 1. **Generate an upload keystore** (never commit `.jks` files):
    ```bash
@@ -67,7 +71,7 @@ To replace it with a custom build of Blockbench Web:
    - `KEYSTORE_BASE64`: Base64 output from step 1
    - `KEYSTORE_PASSWORD`: Keystore password (`STORE_PASSWORD`)
    - `KEY_PASSWORD`: Key password (`KEY_PASSWORD`)
-3. **Trigger a release build**:
-   - Push a tag such as `git tag v1.0.0 && git push origin v1.0.0`, or trigger **Android Build** manually from GitHub Actions (or from the **Git → Build APK** button inside the app).
+3. **Trigger a build**:
+   - Push to `main`/`master`, push a tag such as `git tag v1.0.0 && git push origin v1.0.0`, or trigger **Android Build** manually from GitHub Actions (or from **Git → Build APK** inside the app).
 4. **Download the APK**:
    - Download `bedrock-studio-debug-apk` / `bedrock-studio-release` from the GitHub Actions run artifacts or the GitHub Release page, or install directly from the **Git** tab in Bedrock Studio.

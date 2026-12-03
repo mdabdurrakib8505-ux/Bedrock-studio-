@@ -105,7 +105,7 @@ fun GitScreen(
                         )
                     }
                     Text(
-                        "Required fine-grained PAT scopes: Contents (Read & Write), Actions (Read & Write).",
+                        "Required fine-grained PAT scopes: Contents (Read & Write), Actions (Read & Write), Workflows (Read & Write).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
