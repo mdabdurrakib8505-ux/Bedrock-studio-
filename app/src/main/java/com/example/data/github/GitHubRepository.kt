@@ -439,8 +439,6 @@ class GitHubRepository @Inject constructor(
 name: Android Build
 on:
   push:
-    branches: [ "**" ]
-    tags: [ "v*" ]
   pull_request:
   workflow_dispatch:
 
@@ -448,11 +446,10 @@ concurrency:
   group: build-${'$'}{{ github.ref }}
   cancel-in-progress: true
 
-permissions:
-  contents: write
-
 jobs:
   build-debug:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
