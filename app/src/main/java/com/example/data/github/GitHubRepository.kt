@@ -439,7 +439,7 @@ class GitHubRepository @Inject constructor(
 name: Android Build
 on:
   push:
-    branches: [ main, master ]
+    branches: [ "**" ]
     tags: [ "v*" ]
   pull_request:
   workflow_dispatch:
@@ -460,14 +460,41 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
+          java-version: 21
       - uses: gradle/actions/setup-gradle@v4
-      - name: Make gradlew executable
-        run: chmod +x ./gradlew
+        with:
+          gradle-version: "9.3.1"
+      - name: Accept Android SDK licenses
+        run: |
+          if [ -n "${'$'}{ANDROID_HOME:-}" ] && [ -x "${'$'}ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "${'$'}ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          fi
+      - name: Prepare debug keystore and Gradle wrapper
+        run: |
+          if [ ! -f debug.keystore ]; then
+            if [ -f debug.keystore.base64 ]; then
+              base64 -d debug.keystore.base64 > debug.keystore
+            else
+              keytool -genkeypair -v -keystore debug.keystore -storepass android \
+                -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
+                -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+            fi
+          fi
+          if [ -f gradlew ]; then chmod +x ./gradlew; fi
       - name: Run unit tests
-        run: ./gradlew testDebugUnitTest --stacktrace
+        run: |
+          if [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            ./gradlew testDebugUnitTest --stacktrace
+          else
+            gradle testDebugUnitTest --stacktrace
+          fi
       - name: Build debug APK
-        run: ./gradlew assembleDebug --stacktrace
+        run: |
+          if [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            ./gradlew assembleDebug --stacktrace
+          else
+            gradle assembleDebug --stacktrace
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: bedrock-studio-debug-apk

@@ -19,7 +19,7 @@ A mobile IDE for creating, editing, packaging, previewing, and versioning **Mine
 ## Setup & Building Locally
 
 ### Prerequisites
-- JDK 17 (pinned for CI and local Gradle builds)
+- JDK 21 (pinned for CI and local Gradle builds)
 - Android SDK (API 36)
 
 ```bash
