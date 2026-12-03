@@ -41,6 +41,7 @@ class MainActivity : ComponentActivity() {
 
             BedrockStudioTheme(
                 editorTheme = settings.editorTheme,
+                accentTheme = settings.accentTheme,
                 dynamicColor = settings.dynamicColor
             ) {
                 BedrockStudioRoot(

@@ -176,6 +176,13 @@ enum class EditorTheme(val label: String) {
     AMOLED("AMOLED Black")
 }
 
+enum class AccentTheme(val label: String) {
+    EMERALD("Emerald"),
+    CYAN("Diamond Cyan"),
+    AMBER("Blaze Amber"),
+    VIOLET("Enderman Violet")
+}
+
 enum class AiProviderType(val label: String, val defaultBaseUrl: String, val defaultModel: String) {
     GEMINI("Google Gemini", "https://generativelanguage.googleapis.com/v1beta", "gemini-2.5-flash"),
     OPENAI("OpenAI", "https://api.openai.com/v1", "gpt-4o-mini"),
@@ -193,7 +200,11 @@ data class AiProviderProfile(
     val temperature: Float = 0.2f,
     val maxTokens: Int = 4096,
     val systemPrompt: String = DEFAULT_AI_SYSTEM_PROMPT,
-    val isDefault: Boolean = false
+    val isDefault: Boolean = false,
+    val supportsStreaming: Boolean = true,
+    val supportsTools: Boolean = true,
+    val sortOrder: Int = 0,
+    val fallbackProfileId: String? = null
 ) {
     companion object {
         const val DEFAULT_AI_SYSTEM_PROMPT =
@@ -202,6 +213,17 @@ data class AiProviderProfile(
                 "and @minecraft/server Script API JavaScript. Always plan concisely before file edits."
     }
 }
+
+data class AiDiagnosticsState(
+    val providerName: String = "",
+    val modelId: String = "",
+    val endpointUrl: String = "",
+    val httpStatus: Int? = null,
+    val latencyMs: Long = 0L,
+    val success: Boolean = false,
+    val detail: String = "No requests executed yet",
+    val timestamp: Long = System.currentTimeMillis()
+)
 
 enum class AiMode(val label: String) {
     CHAT("Chat"),
@@ -227,6 +249,12 @@ data class PendingToolAction(
     val oldContent: String?,
     val newContent: String?,
     val description: String
+)
+
+data class PendingAiRequest(
+    val prompt: String,
+    val chatScopeId: String? = null,
+    val onReadyCallback: (() -> Unit)? = null
 )
 
 @Serializable
@@ -328,10 +356,23 @@ data class ModelAnimation(
 
 data class StudioSettings(
     val editorTheme: EditorTheme = EditorTheme.DARK,
+    val accentTheme: AccentTheme = AccentTheme.EMERALD,
     val dynamicColor: Boolean = false,
     val fontSizeSp: Float = 13f,
+    val lineSpacingMultiplier: Float = 1.45f,
+    val ligaturesEnabled: Boolean = true,
     val wordWrap: Boolean = false,
     val autoSaveEnabled: Boolean = true,
+    val formatOnSave: Boolean = false,
+    val defaultEol: String = "LF",
+    val defaultEncoding: String = "UTF-8",
+    val largeFileThresholdBytes: Long = 512 * 1024L,
+    val indentGuidesEnabled: Boolean = true,
+    val rainbowBracketsEnabled: Boolean = true,
+    val whitespaceMarkersEnabled: Boolean = false,
+    val inlineAiSuggestions: Boolean = false,
+    val autoFallbackModelEnabled: Boolean = true,
+    val showPerformanceHud: Boolean = false,
     val targetMinecraftVersion: MinecraftTargetVersion = MinecraftTargetVersion.MC_1_21_0,
     val languageCode: String = "en",
     val telemetryEnabled: Boolean = false,

@@ -9,9 +9,10 @@ import androidx.room.RoomDatabase
         SnapshotEntity::class,
         AiMessageEntity::class,
         ProviderProfileEntity::class,
-        FilePinEntity::class
+        FilePinEntity::class,
+        EditorBookmarkEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class StudioDatabase : RoomDatabase() {
@@ -20,4 +21,5 @@ abstract class StudioDatabase : RoomDatabase() {
     abstract fun aiMessageDao(): AiMessageDao
     abstract fun providerProfileDao(): ProviderProfileDao
     abstract fun filePinDao(): FilePinDao
+    abstract fun bookmarkDao(): BookmarkDao
 }

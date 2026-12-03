@@ -125,6 +125,15 @@ class GitHubRepository @Inject constructor(
         return runCatching { json.decodeFromString<GitHubProjectConfig>(cfgFile.readText()) }.getOrNull()
     }
 
+    suspend fun fetchFileAtRemoteHead(project: AddonProject, relativePath: String): Result<String> = safeCall {
+        val cfg = readProjectConfig(project)
+            ?: throw IllegalStateException("Project is not linked to a GitHub repository.")
+        val cleanPath = relativePath.trimStart('/')
+        gitHubApi.rawFileContent(cfg.owner, cfg.repo, cleanPath, cfg.branch).use { body ->
+            body.string()
+        }
+    }
+
     suspend fun linkProjectToRepo(
         project: AddonProject,
         owner: String,

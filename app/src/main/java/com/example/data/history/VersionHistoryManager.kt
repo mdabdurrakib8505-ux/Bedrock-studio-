@@ -174,6 +174,25 @@ class VersionHistoryManager @Inject constructor(
         false
     }
 
+    suspend fun readSingleFileText(
+        snapshot: SnapshotRecord,
+        relativePath: String
+    ): String? = withContext(Dispatchers.IO) {
+        val zipFile = File(snapshot.zipPath)
+        if (!zipFile.exists()) return@withContext null
+        ZipInputStream(zipFile.inputStream()).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                if (!entry.isDirectory && entry.name.replace('\\', '/') == relativePath) {
+                    return@withContext zis.readBytes().decodeToString()
+                }
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+        null
+    }
+
     suspend fun deleteSnapshot(snapshot: SnapshotRecord) = withContext(Dispatchers.IO) {
         File(snapshot.zipPath).delete()
         snapshotDao.deleteById(snapshot.id)

@@ -1,20 +1,28 @@
 package com.example.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Code
@@ -39,28 +47,36 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import com.example.core.security.CrashHandler
 import com.example.ui.ai.AiScreen
 import com.example.ui.editor.EditorScreen
 import com.example.ui.git.GitScreen
@@ -69,6 +85,7 @@ import com.example.ui.projects.ProjectsScreen
 import com.example.ui.projects.ProjectsViewModel
 import com.example.ui.settings.SettingsScreen
 import com.example.ui.settings.SettingsViewModel
+import com.example.ui.theme.JetBrainsMonoFontFamily
 import kotlinx.serialization.Serializable
 
 @Serializable object ProjectsRoute
@@ -102,16 +119,23 @@ fun BedrockStudioRoot(
     projectsViewModel: ProjectsViewModel = hiltViewModel(),
     settingsViewModel: SettingsViewModel = hiltViewModel()
 ) {
+    val context = LocalContext.current
     val navController = rememberNavController()
     val currentRoute by sharedState.selectedTabRoute.collectAsStateWithLifecycle()
     val settings by settingsViewModel.settingsFlow.collectAsStateWithLifecycle()
+    val keybindings by settingsViewModel.keybindingsFlow.collectAsStateWithLifecycle()
     val projectsState by projectsViewModel.uiState.collectAsStateWithLifecycle()
     val haptics = LocalHapticFeedback.current
     var showCommandPalette by remember { mutableStateOf(false) }
+    var crashReport by remember { mutableStateOf(CrashHandler.readLastCrashReport(context)) }
+    var onboardingStep by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(currentRoute) {
         val dest = studioTabs.firstOrNull { it.routeKey == currentRoute }?.routeObj ?: return@LaunchedEffect
         navController.navigate(dest) {
+            popUpTo(navController.graph.findStartDestination().id) {
+                saveState = true
+            }
             launchSingleTop = true
             restoreState = true
         }
@@ -119,6 +143,7 @@ fun BedrockStudioRoot(
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useRail = maxWidth >= 680.dp
+        val isTabletWide = maxWidth >= 960.dp
 
         Scaffold(
             contentWindowInsets = WindowInsets.safeDrawing,
@@ -208,7 +233,23 @@ fun BedrockStudioRoot(
                                 viewModel = projectsViewModel
                             )
                         }
-                        composable<EditorRoute> { EditorScreen() }
+                        composable<EditorRoute> {
+                            if (isTabletWide && projectsState.activeProject != null) {
+                                Row(modifier = Modifier.fillMaxSize()) {
+                                    Surface(tonalElevation = 1.dp, modifier = Modifier.weight(0.34f).fillMaxHeight()) {
+                                        ProjectsScreen(
+                                            onOpenInEditor = { projId, path, line -> sharedState.openFileInEditor(projId, path, line) },
+                                            onAskAiFix = { projId, prompt -> sharedState.triggerAiFix(projId, prompt) },
+                                            viewModel = projectsViewModel
+                                        )
+                                    }
+                                    Spacer(Modifier.width(1.dp).fillMaxHeight())
+                                    Box(modifier = Modifier.weight(0.66f).fillMaxHeight()) { EditorScreen() }
+                                }
+                            } else {
+                                EditorScreen()
+                            }
+                        }
                         composable<ModelsRoute> { ModelsScreen() }
                         composable<AiRoute> { AiScreen() }
                         composable<GitRoute> { GitScreen() }
@@ -223,16 +264,39 @@ fun BedrockStudioRoot(
         var cmdQuery by remember { mutableStateOf("") }
         val activeProj = projectsState.activeProject
         val fileCommands = projectsState.files.filter { !it.isDirectory }.map {
-            "Open ${it.relativePath}" to {
+            Triple("Open ${it.relativePath}", "File") {
                 if (activeProj != null) sharedState.openFileInEditor(activeProj.id, it.relativePath)
             }
         }
         val tabCommands = studioTabs.map { tab ->
-            "Go to ${tab.label}" to { sharedState.navigateToTab(tab.routeKey) }
+            Triple("Go to ${tab.label}", "Tab") { sharedState.navigateToTab(tab.routeKey) }
         }
-        val allCommands = (tabCommands + fileCommands).filter {
-            cmdQuery.isBlank() || it.first.contains(cmdQuery, ignoreCase = true)
-        }.take(25)
+        val aiCommands = listOf(
+            Triple("AI: Explain Active File", keybindings["ai_assist"] ?: "Ctrl+K") {
+                sharedState.triggerEditorAiAction("Explain", "Explain this file concisely.")
+            },
+            Triple("AI: Fix Errors in Active File", "AI") {
+                sharedState.triggerEditorAiAction("Fix", "Fix all syntax and Bedrock schema errors in this file.")
+            },
+            Triple("AI: Refactor & Clean Up", "AI") {
+                sharedState.triggerEditorAiAction("Refactor", "Refactor this file for clarity and valid Bedrock best practices.")
+            },
+            Triple("AI: Convert format_version to 1.21.60", "AI") {
+                sharedState.triggerEditorAiAction("Convert", "Convert format_version and schema to Minecraft Bedrock 1.21.60.")
+            },
+            Triple("AI: Write Unit Tests / Validation Checks", "AI") {
+                sharedState.triggerEditorAiAction("Tests", "Write unit tests or Script API checks for this file.")
+            },
+            Triple("Terminal: Open Task Runner & Script Logs", "Task") {
+                sharedState.triggerTaskRunner()
+            }
+        )
+        val allCommands = (aiCommands + tabCommands + fileCommands)
+            .map { cmd -> cmd to fuzzyMatchScore(cmdQuery, cmd.first) }
+            .filter { (cmd, score) -> cmdQuery.isBlank() || score > 0 }
+            .sortedByDescending { it.second }
+            .map { it.first }
+            .take(30)
 
         AlertDialog(
             onDismissRequest = { showCommandPalette = false },
@@ -242,14 +306,13 @@ fun BedrockStudioRoot(
                     OutlinedTextField(
                         value = cmdQuery,
                         onValueChange = { cmdQuery = it },
-                        placeholder = { Text("Jump to file or screen...") },
+                        placeholder = { Text("Fuzzy search files, AI actions, tabs...") },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true
                     )
-                    LazyColumn(modifier = Modifier.height(220.dp)) {
-                        items(allCommands) { (label, action) ->
-                            Text(
-                                label,
+                    LazyColumn(modifier = Modifier.height(250.dp)) {
+                        items(allCommands) { (label, badge, action) ->
+                            Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
@@ -257,8 +320,12 @@ fun BedrockStudioRoot(
                                         showCommandPalette = false
                                     }
                                     .padding(vertical = 8.dp),
-                                style = MaterialTheme.typography.bodyMedium
-                            )
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(label, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                                Text(badge, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                            }
                         }
                     }
                 }
@@ -270,18 +337,90 @@ fun BedrockStudioRoot(
     if (!settings.onboardingCompleted) {
         AlertDialog(
             onDismissRequest = { settingsViewModel.setOnboardingCompleted(true) },
-            title = { Text("Welcome to Bedrock Studio") },
+            title = {
+                Text(if (onboardingStep == 0) "Step 1 of 2: Connect AI Model" else "Step 2 of 2: Create First Project")
+            },
             text = {
                 Text(
-                    "Build Minecraft Bedrock add-ons end-to-end on mobile: paired BP+RP projects, syntax-highlighted code IDE, " +
-                        "OpenGL 3D viewer & offline Blockbench, GitHub sync + Actions APK builds, and a multi-provider AI agent."
+                    if (onboardingStep == 0) {
+                        "Bedrock Studio supports Gemini, OpenAI, Anthropic, OpenRouter, and custom endpoints. " +
+                            "Keys are encrypted on-device in Android Keystore."
+                    } else {
+                        "Create a paired Behavior Pack + Resource Pack from templates, or import any .mcaddon / .mcpack / .bbmodel archive."
+                    }
                 )
             },
             confirmButton = {
-                Button(onClick = { settingsViewModel.setOnboardingCompleted(true) }) {
-                    Text("Get Started")
+                if (onboardingStep == 0) {
+                    Button(onClick = { onboardingStep = 1 }) { Text("Next") }
+                } else {
+                    Button(onClick = {
+                        settingsViewModel.setOnboardingCompleted(true)
+                        sharedState.navigateToTab("projects")
+                    }) { Text("Start Building") }
+                }
+            },
+            dismissButton = {
+                Row {
+                    if (onboardingStep == 0) {
+                        OutlinedButton(onClick = {
+                            settingsViewModel.setOnboardingCompleted(true)
+                            sharedState.navigateToTab("ai")
+                        }) { Text("Add API Key") }
+                    }
+                    TextButton(onClick = { settingsViewModel.setOnboardingCompleted(true) }) { Text("Skip") }
                 }
             }
         )
     }
+
+    crashReport?.let { report ->
+        AlertDialog(
+            onDismissRequest = {
+                CrashHandler.clearLastCrashReport(context)
+                crashReport = null
+            },
+            title = { Text("Recovered From Previous Crash") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Your open tabs and autosaved workspace files remain intact. Crash details:", style = MaterialTheme.typography.bodySmall)
+                    Surface(color = MaterialTheme.colorScheme.surfaceVariant, modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            report.take(2000),
+                            fontFamily = JetBrainsMonoFontFamily,
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.heightIn(max = 200.dp).verticalScroll(rememberScrollState()).padding(8.dp)
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("Bedrock Studio Crash", report))
+                }) { Text("Copy Crash Report") }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    CrashHandler.clearLastCrashReport(context)
+                    crashReport = null
+                }) { Text("Dismiss") }
+            }
+        )
+    }
+}
+
+private fun fuzzyMatchScore(query: String, target: String): Int {
+    val q = query.trim().lowercase()
+    if (q.isEmpty()) return 1
+    val t = target.lowercase()
+    if (t.contains(q)) return 100 + q.length * 4
+    var qi = 0
+    for (ch in t) {
+        if (ch == q[qi]) {
+            qi++
+            if (qi == q.length) return 40 + q.length
+        }
+    }
+    return 0
 }

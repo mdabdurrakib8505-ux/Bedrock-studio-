@@ -1,3 +1,8 @@
 <resources>
     <string name="app_name">Bedrock Studio</string>
+    <string name="cmd_palette_desc">Open command palette</string>
+    <string name="onboarding_title_1">Step 1 of 2: Connect AI Model</string>
+    <string name="onboarding_title_2">Step 2 of 2: Create First Project</string>
+    <string name="crash_recovery_title">Recovered From Previous Crash</string>
+    <string name="blockbench_error_title">Blockbench WebView Unavailable</string>
 </resources>

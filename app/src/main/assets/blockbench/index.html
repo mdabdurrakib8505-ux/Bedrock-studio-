@@ -1,296 +1,82 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no" />
-<title>Blockbench Offline Studio</title>
-<style>
-  :root {
-    --bg: #0b1014;
-    --panel: #121a21;
-    --border: #253340;
-    --accent: #2ee59d;
-    --cyan: #38bdf8;
-    --text: #e6eef4;
-    --muted: #8b9eb0;
-  }
-  * { box-sizing: border-box; user-select: none; -webkit-tap-highlight-color: transparent; }
-  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: var(--bg); color: var(--text); font-family: system-ui, sans-serif; overflow: hidden; }
-  #app { display: flex; flex-direction: column; width: 100%; height: 100%; }
-  #topbar { display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--border); font-size: 13px; }
-  #topbar .title { font-weight: 700; color: var(--accent); letter-spacing: 0.4px; }
-  #viewport { position: relative; flex: 1; touch-action: none; }
-  canvas { display: block; width: 100%; height: 100%; }
-  #inspector { background: var(--panel); border-top: 1px solid var(--border); padding: 8px 10px; max-height: 34%; overflow-y: auto; font-size: 12px; }
-  .row { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; flex-wrap: wrap; }
-  .btn { background: #1a252f; color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font-size: 12px; font-weight: 600; }
-  .btn.primary { background: var(--accent); color: #052e1e; border-color: var(--accent); }
-  .btn.active { border-color: var(--cyan); color: var(--cyan); }
-  input[type="number"], input[type="text"] { background: #0b1014; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 4px 6px; width: 56px; font-size: 12px; }
-  .chip { padding: 4px 8px; border-radius: 12px; background: #19232c; border: 1px solid var(--border); font-size: 11px; }
-  .chip.sel { border-color: var(--accent); color: var(--accent); }
-</style>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=5.0,user-scalable=yes" />
+  <title>Blockbench Offline Studio</title>
+  <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
 <div id="app">
   <div id="topbar">
     <span class="title">Blockbench Offline Studio</span>
-    <span id="status" style="color:var(--muted)">Ready</span>
+    <span id="status">Ready</span>
   </div>
-  <div id="viewport"><canvas id="gl"></canvas></div>
+
+  <div id="viewport">
+    <canvas id="gl"></canvas>
+    <div id="hud">Loading...</div>
+  </div>
+
+  <div id="tabs">
+    <button class="tab-btn active" data-tab="model" onclick="window.bbApi.switchTab('model')">Model</button>
+    <button class="tab-btn" data-tab="uv" onclick="window.bbApi.switchTab('uv')">Texture</button>
+    <button class="tab-btn" data-tab="anim" onclick="window.bbApi.switchTab('anim')">Animate</button>
+    <button class="tab-btn" data-tab="export" onclick="window.bbApi.switchTab('export')">Export</button>
+  </div>
+
   <div id="inspector">
-    <div class="row">
-      <button class="btn" onclick="addCube()">+ Cube</button>
-      <button class="btn" onclick="deleteSelected()">Delete</button>
-      <button class="btn" onclick="resetCamera()">Reset Cam</button>
-      <button class="btn primary" onclick="saveToProject()">Save Geo</button>
-      <button class="btn" onclick="exportBbModel()">Save .bbmodel</button>
+    <div id="panel-model" class="tab-panel">
+      <div class="row">
+        <button class="btn" onclick="window.bbApi.addBone()">+ Bone</button>
+        <button class="btn" onclick="window.bbApi.addCube()">+ Cube</button>
+        <button class="btn" onclick="window.bbApi.duplicateCube()">Clone</button>
+        <button class="btn danger" onclick="window.bbApi.deleteSelected()">Delete</button>
+        <button class="btn cyan" onclick="window.bbApi.resetCamera()">Cam</button>
+        <button class="btn primary" onclick="window.bbApi.saveToProject()">Save Geo</button>
+      </div>
+      <div class="row" id="boneChips"></div>
+      <div class="row" id="cubeChips"></div>
+      <div id="cubeEditor"></div>
     </div>
-    <div class="row" id="boneChips"></div>
-    <div class="row" id="cubeEditor"></div>
+
+    <div id="panel-uv" class="tab-panel hidden">
+      <div class="row">
+        <canvas id="uvCanvas" width="128" height="128" onclick="window.bbApi.paintUvAt(event.clientX, event.clientY)"></canvas>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          <label class="field">Color <input type="color" value="#2ee59d" onchange="window.bbApi.setPaintColor(this.value)"></label>
+          <input id="localFileInput" type="file" accept=".bbmodel,.json,.png" style="max-width:170px;font-size:11px;" />
+          <button class="btn primary" onclick="window.bbApi.saveTextureToProject()">Save Texture PNG to RP</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="panel-anim" class="tab-panel hidden">
+      <div class="row">
+        <button id="animPlayBtn" class="btn primary" onclick="window.bbApi.toggleAnim()">Play Anim</button>
+        <input id="animTimeSlider" type="range" min="0" max="2" step="0.05" value="0" oninput="window.bbApi.setAnimTime(this.value)" style="flex:1;" />
+        <button class="btn cyan" onclick="window.bbApi.saveAnimationToProject()">Save .animation.json</button>
+      </div>
+      <p style="color:var(--muted);font-size:11px;margin:4px 0;">
+        Previews bone rotation keyframes in real time and saves directly into RP/animations/.
+      </p>
+    </div>
+
+    <div id="panel-export" class="tab-panel hidden">
+      <div class="row">
+        <label class="field">Identifier <input id="geoIdInput" type="text" value="geometry.studio.custom" onchange="window.bbApi.setGeoId(this.value)"></label>
+      </div>
+      <div class="row">
+        <button class="btn primary" onclick="window.bbApi.saveToProject()">Save .geo.json</button>
+        <button class="btn cyan" onclick="window.bbApi.exportBbModel()">Save .bbmodel</button>
+        <button class="btn" onclick="window.bbApi.copyJsonToClipboard()">Copy JSON</button>
+      </div>
+      <p style="color:var(--muted);font-size:11px;margin:4px 0;">
+        Want full upstream Blockbench Web? Drop the compiled Blockbench web dist files (index.html + js/css bundles) into app/src/main/assets/blockbench/.
+      </p>
+    </div>
   </div>
 </div>
-<script>
-let model = {
-  format_version: "1.12.0",
-  "minecraft:geometry": [{
-    description: { identifier: "geometry.studio.custom", texture_width: 64, texture_height: 64 },
-    bones: [
-      { name: "body", pivot: [0, 8, 0], cubes: [{ origin: [-4, 0, -4], size: [8, 12, 8], uv: [0, 0] }] },
-      { name: "head", parent: "body", pivot: [0, 12, 0], cubes: [{ origin: [-4, 12, -4], size: [8, 8, 8], uv: [0, 16] }] }
-    ]
-  }]
-};
-let selectedBoneIdx = 0;
-let selectedCubeIdx = 0;
-let yaw = 0.65, pitch = 0.35, zoom = 14, panX = 0, panY = -6;
-let dragMode = null, lastX = 0, lastY = 0, pinchDist = 0;
-
-const canvas = document.getElementById("gl");
-const ctx = canvas.getContext("2d");
-
-function resize() {
-  const r = canvas.parentElement.getBoundingClientRect();
-  const dpr = window.devicePixelRatio || 1;
-  canvas.width = Math.max(1, r.width * dpr);
-  canvas.height = Math.max(1, r.height * dpr);
-  draw();
-}
-window.addEventListener("resize", resize);
-
-function projectPoint(x, y, z) {
-  const cy = Math.cos(yaw), sy = Math.sin(yaw);
-  const cp = Math.cos(pitch), sp = Math.sin(pitch);
-  const tx = x + panX, ty = y + panY, tz = z;
-  const rx = tx * cy - tz * sy;
-  const rz1 = tx * sy + tz * cy;
-  const ry = ty * cp - rz1 * sp;
-  const rz = ty * sp + rz1 * cp;
-  const dist = Math.max(4, 34 - zoom);
-  const scale = (Math.min(canvas.width, canvas.height) * 0.9) / (dist + rz * 0.35 + 12);
-  return {
-    x: canvas.width / 2 + rx * scale,
-    y: canvas.height / 2 - ry * scale,
-    depth: rz
-  };
-}
-
-function draw() {
-  ctx.fillStyle = "#0b1014";
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-  // Ground grid
-  ctx.strokeStyle = "#1b2834";
-  ctx.lineWidth = 1;
-  for (let i = -16; i <= 16; i += 4) {
-    const a = projectPoint(i, 0, -16), b = projectPoint(i, 0, 16);
-    ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
-    const c = projectPoint(-16, 0, i), d = projectPoint(16, 0, i);
-    ctx.beginPath(); ctx.moveTo(c.x, c.y); ctx.lineTo(d.x, d.y); ctx.stroke();
-  }
-
-  const geo = (model["minecraft:geometry"] && model["minecraft:geometry"][0]) || { bones: [] };
-  const faces = [];
-  (geo.bones || []).forEach((bone, bIdx) => {
-    (bone.cubes || []).forEach((cube, cIdx) => {
-      const [ox, oy, oz] = cube.origin || [0,0,0];
-      const [sx, sy, sz] = cube.size || [4,4,4];
-      const v = [
-        [ox, oy, oz], [ox+sx, oy, oz], [ox+sx, oy+sy, oz], [ox, oy+sy, oz],
-        [ox, oy, oz+sz], [ox+sx, oy, oz+sz], [ox+sx, oy+sy, oz+sz], [ox, oy+sy, oz+sz]
-      ].map(p => projectPoint(p[0], p[1], p[2]));
-      const quads = [
-        [0,1,2,3], [4,5,6,7], [0,1,5,4], [2,3,7,6], [1,2,6,5], [0,3,7,4]
-      ];
-      const isSel = (bIdx === selectedBoneIdx && cIdx === selectedCubeIdx);
-      quads.forEach((q, qIdx) => {
-        const avgDepth = (v[q[0]].depth + v[q[1]].depth + v[q[2]].depth + v[q[3]].depth) / 4;
-        faces.push({ pts: q.map(i => v[i]), depth: avgDepth, isSel, shade: 0.72 + (qIdx % 3) * 0.1 });
-      });
-    });
-  });
-
-  faces.sort((a, b) => a.depth - b.depth);
-  faces.forEach(f => {
-    ctx.beginPath();
-    ctx.moveTo(f.pts[0].x, f.pts[0].y);
-    for (let i = 1; i < 4; i++) ctx.lineTo(f.pts[i].x, f.pts[i].y);
-    ctx.closePath();
-    ctx.fillStyle = f.isSel
-      ? `rgba(46, 229, 157, ${0.45 * f.shade})`
-      : `rgba(56, 189, 248, ${0.32 * f.shade})`;
-    ctx.fill();
-    ctx.strokeStyle = f.isSel ? "#2ee59d" : "#5cc8f8";
-    ctx.lineWidth = f.isSel ? 2 : 1;
-    ctx.stroke();
-  });
-}
-
-function renderInspector() {
-  const geo = model["minecraft:geometry"][0];
-  const bones = geo.bones || [];
-  const chipsEl = document.getElementById("boneChips");
-  chipsEl.innerHTML = "";
-  bones.forEach((b, i) => {
-    const btn = document.createElement("button");
-    btn.className = "chip" + (i === selectedBoneIdx ? " sel" : "");
-    btn.textContent = b.name + " (" + (b.cubes ? b.cubes.length : 0) + ")";
-    btn.onclick = () => { selectedBoneIdx = i; selectedCubeIdx = 0; renderInspector(); draw(); };
-    chipsEl.appendChild(btn);
-  });
-
-  const ed = document.getElementById("cubeEditor");
-  const bone = bones[selectedBoneIdx];
-  const cube = bone && bone.cubes && bone.cubes[selectedCubeIdx];
-  if (!cube) { ed.innerHTML = "<span style='color:var(--muted)'>No cubes in bone</span>"; return; }
-  ed.innerHTML = `
-    <span>Origin:</span>
-    <input type="number" value="${cube.origin[0]}" onchange="updateCube('origin',0,this.value)">
-    <input type="number" value="${cube.origin[1]}" onchange="updateCube('origin',1,this.value)">
-    <input type="number" value="${cube.origin[2]}" onchange="updateCube('origin',2,this.value)">
-    <span>Size:</span>
-    <input type="number" value="${cube.size[0]}" onchange="updateCube('size',0,this.value)">
-    <input type="number" value="${cube.size[1]}" onchange="updateCube('size',1,this.value)">
-    <input type="number" value="${cube.size[2]}" onchange="updateCube('size',2,this.value)">
-  `;
-}
-
-function updateCube(field, axis, val) {
-  const num = parseFloat(val) || 0;
-  const cube = model["minecraft:geometry"][0].bones[selectedBoneIdx].cubes[selectedCubeIdx];
-  cube[field][axis] = num;
-  draw();
-}
-
-function addCube() {
-  const bone = model["minecraft:geometry"][0].bones[selectedBoneIdx];
-  if (!bone) return;
-  bone.cubes = bone.cubes || [];
-  bone.cubes.push({ origin: [-2, 0, -2], size: [4, 4, 4], uv: [0, 0] });
-  selectedCubeIdx = bone.cubes.length - 1;
-  renderInspector();
-  draw();
-}
-
-function deleteSelected() {
-  const bone = model["minecraft:geometry"][0].bones[selectedBoneIdx];
-  if (bone && bone.cubes && bone.cubes.length > 0) {
-    bone.cubes.splice(selectedCubeIdx, 1);
-    selectedCubeIdx = Math.max(0, selectedCubeIdx - 1);
-    renderInspector();
-    draw();
-  }
-}
-
-function resetCamera() { yaw = 0.65; pitch = 0.35; zoom = 14; panX = 0; panY = -6; draw(); }
-
-function loadModelFromHost(jsonStr) {
-  try {
-    const parsed = JSON.parse(jsonStr);
-    if (parsed["minecraft:geometry"]) {
-      model = parsed;
-    } else if (parsed.elements) {
-      // Convert .bbmodel elements into Bedrock geometry preview
-      const cubes = parsed.elements.map(e => {
-        const from = e.from || [0,0,0], to = e.to || [4,4,4];
-        return { origin: [from[0], from[1], from[2]], size: [to[0]-from[0], to[1]-from[1], to[2]-from[2]], uv: e.uv_offset || [0,0] };
-      });
-      model = {
-        format_version: "1.12.0",
-        "minecraft:geometry": [{
-          description: { identifier: "geometry.studio." + (parsed.name || "model"), texture_width: 64, texture_height: 64 },
-          bones: [{ name: "root", pivot: [0,0,0], cubes }]
-        }]
-      };
-    }
-    selectedBoneIdx = 0; selectedCubeIdx = 0;
-    document.getElementById("status").textContent = "Loaded from project";
-    renderInspector();
-    draw();
-  } catch (e) {
-    document.getElementById("status").textContent = "Parse error: " + e.message;
-  }
-}
-
-function saveToProject() {
-  const out = JSON.stringify(model, null, 2);
-  if (window.BedrockBridge) {
-    window.BedrockBridge.saveBedrockGeometry(out);
-    document.getElementById("status").textContent = "Saved .geo.json!";
-  }
-}
-
-function exportBbModel() {
-  const geo = model["minecraft:geometry"][0];
-  const elements = [];
-  (geo.bones || []).forEach(b => (b.cubes || []).forEach((c, i) => {
-    elements.push({
-      name: b.name + "_" + i,
-      from: c.origin,
-      to: [c.origin[0]+c.size[0], c.origin[1]+c.size[1], c.origin[2]+c.size[2]],
-      uv_offset: c.uv || [0, 0]
-    });
-  }));
-  const bb = { meta: { format_version: "4.5", model_format: "bedrock" }, name: geo.description.identifier, resolution: { width: geo.description.texture_width || 64, height: geo.description.texture_height || 64 }, elements };
-  if (window.BedrockBridge) {
-    window.BedrockBridge.saveBbModel(JSON.stringify(bb, null, 2));
-    document.getElementById("status").textContent = "Saved .bbmodel!";
-  }
-}
-
-canvas.addEventListener("pointerdown", e => { dragMode = "orbit"; lastX = e.clientX; lastY = e.clientY; });
-canvas.addEventListener("pointermove", e => {
-  if (!dragMode) return;
-  const dx = e.clientX - lastX, dy = e.clientY - lastY;
-  lastX = e.clientX; lastY = e.clientY;
-  yaw += dx * 0.01;
-  pitch = Math.max(-1.4, Math.min(1.4, pitch + dy * 0.01));
-  draw();
-});
-canvas.addEventListener("pointerup", () => { dragMode = null; });
-canvas.addEventListener("wheel", e => { zoom = Math.max(-10, Math.min(28, zoom - e.deltaY * 0.02)); draw(); });
-canvas.addEventListener("touchstart", e => {
-  if (e.touches.length === 2) {
-    pinchDist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
-  }
-}, { passive: true });
-canvas.addEventListener("touchmove", e => {
-  if (e.touches.length === 2) {
-    const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
-    zoom = Math.max(-10, Math.min(28, zoom + (d - pinchDist) * 0.05));
-    pinchDist = d;
-    draw();
-  }
-}, { passive: true });
-
-window.addEventListener("DOMContentLoaded", () => {
-  resize();
-  renderInspector();
-  if (window.BedrockBridge) {
-    const initial = window.BedrockBridge.getInitialModelJson();
-    if (initial) loadModelFromHost(initial);
-  }
-});
-</script>
+<script src="./app.js"></script>
 </body>
 </html>

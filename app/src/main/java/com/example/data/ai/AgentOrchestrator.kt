@@ -6,6 +6,7 @@ import com.example.core.database.ProviderProfileDao
 import com.example.core.database.ProviderProfileEntity
 import com.example.core.datastore.SettingsDataStore
 import com.example.core.model.AddonProject
+import com.example.core.model.AiDiagnosticsState
 import com.example.core.model.AiMessage
 import com.example.core.model.AiMode
 import com.example.core.model.AiProviderProfile
@@ -21,6 +22,7 @@ import com.example.data.validation.AddonValidator
 import com.example.data.workspace.ProjectWorkspaceManager
 import com.example.feature.editor.CodeIntelligence
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -48,6 +50,8 @@ class AgentOrchestrator @Inject constructor(
     private val codeIntelligence: CodeIntelligence,
     private val json: Json
 ) {
+
+    val diagnosticsFlow: StateFlow<AiDiagnosticsState?> = llmClient.diagnosticsFlow
 
     val toolSpecs: List<ToolSpec> = listOf(
         tool("list_files", "List all files in the active add-on project.") {},
@@ -77,9 +81,13 @@ class AgentOrchestrator @Inject constructor(
     )
 
     fun observeProfiles(): Flow<List<AiProviderProfile>> =
-        profileDao.observeAll().map { list ->
-            list.map { it.toDomain() }
-        }
+        profileDao.observeAll().map { list -> list.map { it.toDomain() } }
+
+    fun hasRequiredApiKey(profile: AiProviderProfile?): Boolean {
+        if (profile == null) return false
+        if (profile.providerType == AiProviderType.CUSTOM) return true
+        return !secretStore.getAiKey(profile.id).isNullOrBlank()
+    }
 
     suspend fun ensureDefaultProfiles() {
         if (profileDao.getAll().isEmpty()) {
@@ -93,7 +101,10 @@ class AgentOrchestrator @Inject constructor(
                     temperature = 0.2f,
                     maxTokens = 4096,
                     systemPrompt = AiProviderProfile.DEFAULT_AI_SYSTEM_PROMPT,
-                    isDefault = true
+                    isDefault = true,
+                    supportsStreaming = true,
+                    supportsTools = true,
+                    sortOrder = 0
                 )
             )
             profileDao.upsert(
@@ -106,7 +117,10 @@ class AgentOrchestrator @Inject constructor(
                     temperature = 0.2f,
                     maxTokens = 4096,
                     systemPrompt = AiProviderProfile.DEFAULT_AI_SYSTEM_PROMPT,
-                    isDefault = false
+                    isDefault = false,
+                    supportsStreaming = true,
+                    supportsTools = true,
+                    sortOrder = 1
                 )
             )
         }
@@ -114,6 +128,11 @@ class AgentOrchestrator @Inject constructor(
 
     suspend fun saveProfile(profile: AiProviderProfile, apiKey: String?) {
         if (profile.isDefault) profileDao.clearDefault()
+        val existingCount = profileDao.getAll().size
+        val resolvedSort = if (profile.sortOrder == 0 && profileDao.getAll().none { it.id == profile.id }) {
+            existingCount
+        } else profile.sortOrder
+
         profileDao.upsert(
             ProviderProfileEntity(
                 id = profile.id,
@@ -124,11 +143,42 @@ class AgentOrchestrator @Inject constructor(
                 temperature = profile.temperature,
                 maxTokens = profile.maxTokens,
                 systemPrompt = profile.systemPrompt,
-                isDefault = profile.isDefault
+                isDefault = profile.isDefault,
+                supportsStreaming = profile.supportsStreaming,
+                supportsTools = profile.supportsTools,
+                sortOrder = resolvedSort,
+                fallbackProfileId = profile.fallbackProfileId
             )
         )
         if (apiKey != null) {
             secretStore.saveAiKey(profile.id, apiKey)
+        }
+    }
+
+    suspend fun duplicateProfile(source: AiProviderProfile): AiProviderProfile {
+        val copyId = "prof_${UUID.randomUUID().toString().take(6)}"
+        val duplicated = source.copy(
+            id = copyId,
+            name = "${source.name} Copy",
+            isDefault = false,
+            sortOrder = profileDao.getAll().size
+        )
+        val sourceKey = secretStore.getAiKey(source.id)
+        saveProfile(duplicated, sourceKey)
+        return duplicated
+    }
+
+    suspend fun reorderProfile(profileId: String, moveUp: Boolean) {
+        val list = profileDao.getAll().sortedWith(compareBy({ it.sortOrder }, { !it.isDefault }, { it.name })).toMutableList()
+        val idx = list.indexOfFirst { it.id == profileId }
+        if (idx < 0) return
+        val target = if (moveUp) idx - 1 else idx + 1
+        if (target !in list.indices) return
+        val swapped = list[idx]
+        list[idx] = list[target]
+        list[target] = swapped
+        list.forEachIndexed { index, entity ->
+            profileDao.upsert(entity.copy(sortOrder = index))
         }
     }
 
@@ -144,8 +194,8 @@ class AgentOrchestrator @Inject constructor(
         secretStore.deleteAiKey(profileId)
     }
 
-    fun observeMessages(projectId: String): Flow<List<AiMessage>> =
-        messageDao.observeForProject(projectId).map { list ->
+    fun observeMessages(chatScopeId: String): Flow<List<AiMessage>> =
+        messageDao.observeForProject(chatScopeId).map { list ->
             list.map {
                 AiMessage(
                     id = it.id,
@@ -178,8 +228,8 @@ class AgentOrchestrator @Inject constructor(
         }
     }
 
-    suspend fun clearHistory(projectId: String) {
-        messageDao.clearForProject(projectId)
+    suspend fun clearHistory(chatScopeId: String) {
+        messageDao.clearForProject(chatScopeId)
     }
 
     suspend fun buildSystemContext(
@@ -193,7 +243,7 @@ class AgentOrchestrator @Inject constructor(
         val sb = StringBuilder(baseSystemPrompt).append("\n\n")
         sb.append("MODE: ${mode.label}\n")
         if (mode == AiMode.AGENT) {
-            sb.append("PLAN-FIRST PROTOCOL: Output a short numbered plan first, then invoke tools step by step.\n")
+            sb.append("PROTOCOL: Plan concisely first, then invoke tools step by step. Always inspect tool outputs before claiming completion.\n")
         }
         if (project != null) {
             sb.append("PROJECT: ${project.name} (Target Minecraft ${project.targetMcVersion.displayName}, BP=${project.bpDirName}, RP=${project.rpDirName})\n")
@@ -222,14 +272,26 @@ class AgentOrchestrator @Inject constructor(
     ): Flow<LlmEvent> {
         val key = secretStore.getAiKey(profile.id).orEmpty()
         val trimmedHistory = trimHistoryToBudget(history, maxChars = 24_000)
-        val tools = if (mode == AiMode.AGENT) toolSpecs else emptyList()
+        val tools = if (mode == AiMode.AGENT && profile.supportsTools) toolSpecs else emptyList()
         return llmClient.stream(profile, key, trimmedHistory, systemPrompt, tools)
+    }
+
+    suspend fun completeSingleTurn(
+        profile: AiProviderProfile,
+        prompt: String,
+        systemPrompt: String
+    ): Result<String> {
+        val key = secretStore.getAiKey(profile.id).orEmpty()
+        return llmClient.completeSingleTurn(profile, key, prompt, systemPrompt)
     }
 
     suspend fun testProfileConnection(profile: AiProviderProfile): Result<String> {
         val key = secretStore.getAiKey(profile.id).orEmpty()
         return llmClient.testConnection(profile, key)
     }
+
+    suspend fun fetchModelsForProfile(profile: AiProviderProfile, apiKey: String): Result<List<String>> =
+        llmClient.fetchAvailableModels(profile, apiKey)
 
     suspend fun executeReadOnlyToolOrStageWrite(
         project: AddonProject,
@@ -372,7 +434,11 @@ class AgentOrchestrator @Inject constructor(
             temperature = temperature,
             maxTokens = maxTokens,
             systemPrompt = systemPrompt,
-            isDefault = isDefault
+            isDefault = isDefault,
+            supportsStreaming = supportsStreaming,
+            supportsTools = supportsTools,
+            sortOrder = sortOrder,
+            fallbackProfileId = fallbackProfileId
         )
     }
 }

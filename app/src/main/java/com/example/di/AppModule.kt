@@ -57,6 +57,7 @@ object AppModule {
     @Provides fun provideAiMessageDao(db: StudioDatabase): AiMessageDao = db.aiMessageDao()
     @Provides fun provideProviderProfileDao(db: StudioDatabase): ProviderProfileDao = db.providerProfileDao()
     @Provides fun provideFilePinDao(db: StudioDatabase): FilePinDao = db.filePinDao()
+    @Provides fun provideBookmarkDao(db: StudioDatabase): com.example.core.database.BookmarkDao = db.bookmarkDao()
 
     @Provides
     @Singleton

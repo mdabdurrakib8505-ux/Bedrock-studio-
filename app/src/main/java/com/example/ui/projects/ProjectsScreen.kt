@@ -28,6 +28,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
+import androidx.compose.material.icons.automirrored.filled.Sort
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.AudioFile
@@ -54,10 +56,8 @@ import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Sort
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Translate
-import androidx.compose.material.icons.filled.Undo
 import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material.icons.filled.ViewInAr
 import androidx.compose.material3.AlertDialog
@@ -209,7 +209,18 @@ fun ProjectsScreen(
                 }
             }
 
-            if (state.isBusy) {
+            if (state.importProgress != null) {
+                val p = state.importProgress!!
+                Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
+                    Row(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Importing ${p.processedEntries} entries • ${formatBytes(p.processedBytes)} (${p.currentFile.substringAfterLast('/')})", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                        TextButton(onClick = { viewModel.cancelImport() }) { Text("Cancel") }
+                    }
+                }
+            } else if (state.isBusy) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
 
@@ -282,7 +293,7 @@ fun ProjectsScreen(
                     AssistChip(
                         onClick = { viewModel.undoLastFileOp() },
                         label = { Text(state.undoLabel ?: "Undo") },
-                        leadingIcon = { Icon(Icons.Default.Undo, null, modifier = Modifier.size(16.dp)) }
+                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.Undo, null, modifier = Modifier.size(16.dp)) }
                     )
                 }
             }
@@ -319,7 +330,7 @@ fun ProjectsScreen(
                 )
                 Box {
                     IconButton(onClick = { sortMenuExpanded = true }) {
-                        Icon(Icons.Default.Sort, contentDescription = "Sort files")
+                        Icon(Icons.AutoMirrored.Filled.Sort, contentDescription = "Sort files")
                     }
                     DropdownMenu(expanded = sortMenuExpanded, onDismissRequest = { sortMenuExpanded = false }) {
                         FileSortMode.entries.forEach { mode ->

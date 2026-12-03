@@ -112,6 +112,15 @@ interface GitHubApi {
         @Path("branch") branch: String,
         @Body body: GhUpdateRefRequest
     ): GhRefResponse
+
+    @Headers("Accept: application/vnd.github.raw+json")
+    @GET("repos/{owner}/{repo}/contents/{path}")
+    suspend fun rawFileContent(
+        @Path("owner") owner: String,
+        @Path("repo") repo: String,
+        @Path("path", encoded = true) path: String,
+        @Query("ref") ref: String
+    ): ResponseBody
 }
 
 interface GitHubActionsApi {

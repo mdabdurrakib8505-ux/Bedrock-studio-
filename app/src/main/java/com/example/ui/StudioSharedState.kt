@@ -1,7 +1,6 @@
 package com.example.ui
 
 import com.example.core.datastore.SettingsDataStore
-import com.example.core.model.AddonProject
 import com.example.data.workspace.ProjectWorkspaceManager
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,6 +14,7 @@ import javax.inject.Singleton
 
 data class OpenFileRequest(val projectId: String, val relativePath: String, val line: Int = 1)
 data class AiFixRequest(val projectId: String, val prompt: String)
+data class EditorAiActionRequest(val actionLabel: String, val promptTemplate: String)
 
 @Singleton
 class StudioSharedState @Inject constructor(
@@ -32,6 +32,12 @@ class StudioSharedState @Inject constructor(
 
     private val _aiFixEvents = MutableSharedFlow<AiFixRequest>(extraBufferCapacity = 4)
     val aiFixEvents: SharedFlow<AiFixRequest> = _aiFixEvents.asSharedFlow()
+
+    private val _editorAiActionEvents = MutableSharedFlow<EditorAiActionRequest>(extraBufferCapacity = 4)
+    val editorAiActionEvents: SharedFlow<EditorAiActionRequest> = _editorAiActionEvents.asSharedFlow()
+
+    private val _openTaskRunnerEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+    val openTaskRunnerEvents: SharedFlow<Unit> = _openTaskRunnerEvents.asSharedFlow()
 
     private val _activeEditorFilePath = MutableStateFlow<String?>(null)
     val activeEditorFilePath: StateFlow<String?> = _activeEditorFilePath.asStateFlow()
@@ -61,6 +67,16 @@ class StudioSharedState @Inject constructor(
     fun triggerAiFix(projectId: String, prompt: String) {
         _aiFixEvents.tryEmit(AiFixRequest(projectId, prompt))
         _selectedTabRoute.value = "ai"
+    }
+
+    fun triggerEditorAiAction(actionLabel: String, promptTemplate: String) {
+        _editorAiActionEvents.tryEmit(EditorAiActionRequest(actionLabel, promptTemplate))
+        _selectedTabRoute.value = "editor"
+    }
+
+    fun triggerTaskRunner() {
+        _openTaskRunnerEvents.tryEmit(Unit)
+        _selectedTabRoute.value = "editor"
     }
 
     fun updateActiveEditorPath(path: String?) {

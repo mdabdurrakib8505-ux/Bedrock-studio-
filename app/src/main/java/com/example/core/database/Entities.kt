@@ -53,7 +53,11 @@ data class ProviderProfileEntity(
     val temperature: Float,
     val maxTokens: Int,
     val systemPrompt: String,
-    val isDefault: Boolean
+    val isDefault: Boolean,
+    val supportsStreaming: Boolean = true,
+    val supportsTools: Boolean = true,
+    val sortOrder: Int = 0,
+    val fallbackProfileId: String? = null
 )
 
 @Entity(tableName = "file_pins", primaryKeys = ["projectId", "relativePath"])
@@ -62,4 +66,14 @@ data class FilePinEntity(
     val relativePath: String,
     val isPinned: Boolean,
     val lastOpenedAt: Long
+)
+
+@Entity(tableName = "editor_bookmarks")
+data class EditorBookmarkEntity(
+    @PrimaryKey val id: String,
+    val projectId: String,
+    val relativePath: String,
+    val line: Int,
+    val label: String,
+    val createdAt: Long = System.currentTimeMillis()
 )

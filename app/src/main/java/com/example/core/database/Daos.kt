@@ -50,10 +50,10 @@ interface AiMessageDao {
 
 @Dao
 interface ProviderProfileDao {
-    @Query("SELECT * FROM provider_profiles ORDER BY isDefault DESC, name ASC")
+    @Query("SELECT * FROM provider_profiles ORDER BY sortOrder ASC, isDefault DESC, name ASC")
     fun observeAll(): Flow<List<ProviderProfileEntity>>
 
-    @Query("SELECT * FROM provider_profiles")
+    @Query("SELECT * FROM provider_profiles ORDER BY sortOrder ASC, isDefault DESC, name ASC")
     suspend fun getAll(): List<ProviderProfileEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -76,4 +76,19 @@ interface FilePinDao {
 
     @Query("DELETE FROM file_pins WHERE projectId = :projectId AND relativePath = :relativePath")
     suspend fun delete(projectId: String, relativePath: String)
+}
+
+@Dao
+interface BookmarkDao {
+    @Query("SELECT * FROM editor_bookmarks WHERE projectId = :projectId ORDER BY relativePath ASC, line ASC")
+    fun observeForProject(projectId: String): Flow<List<EditorBookmarkEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(bookmark: EditorBookmarkEntity)
+
+    @Query("DELETE FROM editor_bookmarks WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM editor_bookmarks WHERE projectId = :projectId AND relativePath = :relativePath AND line = :line")
+    suspend fun deleteAt(projectId: String, relativePath: String, line: Int)
 }

@@ -57,6 +57,7 @@ data class ProjectsUiState(
     val pendingImportName: String? = null,
     val importConflicts: List<ImportConflict> = emptyList(),
     val importReport: ImportReport? = null,
+    val importProgress: com.example.core.model.ArchiveProgress? = null,
     val isBusy: Boolean = false,
     val statusMessage: String? = null,
     val validationIssues: List<ValidationIssue> = emptyList(),
@@ -78,6 +79,9 @@ class ProjectsViewModel @Inject constructor(
 
     private val _uiState = MutableStateFlow(ProjectsUiState())
     val uiState: StateFlow<ProjectsUiState> = _uiState.asStateFlow()
+
+    private var importJob: kotlinx.coroutines.Job? = null
+    private val importCancelled = java.util.concurrent.atomic.AtomicBoolean(false)
 
     val settingsFlow = settingsDataStore.settingsFlow.stateIn(
         viewModelScope, SharingStarted.WhileSubscribed(5000), com.example.core.model.StudioSettings()
@@ -329,20 +333,35 @@ class ProjectsViewModel @Inject constructor(
     }
 
     private fun executeImport(uri: Uri, displayName: String, target: AddonProject?, resolution: ConflictResolution) {
-        viewModelScope.launch {
-            _uiState.update { it.copy(isBusy = true) }
-            archiveManager.importArchiveAsProject(uri, displayName, target, resolution).collect { res ->
+        importJob?.cancel()
+        importCancelled.set(false)
+        importJob = viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, importProgress = com.example.core.model.ArchiveProgress(0, 0L, displayName)) }
+            archiveManager.importArchiveAsProject(
+                uri = uri,
+                displayName = displayName,
+                targetProject = target,
+                conflictResolution = resolution,
+                isCancelled = { importCancelled.get() },
+                onProgress = { prog -> _uiState.update { it.copy(importProgress = prog) } }
+            ).collect { res ->
                 res.fold(
                     onSuccess = { report ->
-                        _uiState.update { it.copy(isBusy = false, importReport = report) }
+                        _uiState.update { it.copy(isBusy = false, importProgress = null, importReport = report) }
                         refreshFiles()
                     },
                     onFailure = { err ->
-                        _uiState.update { it.copy(isBusy = false, statusMessage = "Import failed: ${err.message}") }
+                        _uiState.update { it.copy(isBusy = false, importProgress = null, statusMessage = "Import stopped: ${err.message}") }
                     }
                 )
             }
         }
+    }
+
+    fun cancelImport() {
+        importCancelled.set(true)
+        importJob?.cancel()
+        _uiState.update { it.copy(isBusy = false, importProgress = null, statusMessage = "Import cancelled") }
     }
 
     fun dismissImportReport() {

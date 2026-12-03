@@ -51,6 +51,7 @@ class AddonArchiveManager @Inject constructor(
         input: InputStream,
         destDir: File,
         maxBytes: Long = DEFAULT_MAX_BYTES,
+        isCancelled: () -> Boolean = { false },
         onProgress: ((ArchiveProgress) -> Unit)? = null
     ) {
         val canonicalDest = destDir.canonicalFile
@@ -59,9 +60,10 @@ class AddonArchiveManager @Inject constructor(
         var entryCount = 0
 
         try {
-            ZipInputStream(input).use { zis ->
+            ZipInputStream(input.buffered(65536)).use { zis ->
                 var entry = zis.nextEntry
                 while (entry != null) {
+                    if (isCancelled()) throw IOException("Archive import cancelled by user")
                     val entryName = entry.name.replace('\\', '/')
                     if (entryName.startsWith("/") || entryName.contains("..")) {
                         throw SecurityException("Blocked zip-slip entry: ${entry.name}")
@@ -78,10 +80,11 @@ class AddonArchiveManager @Inject constructor(
                         outFile.mkdirs()
                     } else {
                         outFile.parentFile?.mkdirs()
-                        outFile.outputStream().use { out ->
-                            val buf = ByteArray(8192)
+                        outFile.outputStream().buffered(32768).use { out ->
+                            val buf = ByteArray(16384)
                             var n: Int
                             while (zis.read(buf).also { n = it } > 0) {
+                                if (isCancelled()) throw IOException("Archive import cancelled by user")
                                 totalBytes += n
                                 if (totalBytes > maxBytes) {
                                     throw IOException("Archive exceeds max size limit (${maxBytes / (1024 * 1024)} MB)")
@@ -129,7 +132,9 @@ class AddonArchiveManager @Inject constructor(
         uri: Uri,
         displayName: String,
         targetProject: AddonProject? = null,
-        conflictResolution: ConflictResolution = ConflictResolution.KEEP_BOTH
+        conflictResolution: ConflictResolution = ConflictResolution.KEEP_BOTH,
+        isCancelled: () -> Boolean = { false },
+        onProgress: ((ArchiveProgress) -> Unit)? = null
     ): Flow<Result<ImportReport>> = flow {
         val tempDir = File(context.cacheDir, "import_stage_${UUID.randomUUID().toString().take(8)}")
         try {
@@ -164,14 +169,15 @@ class AddonArchiveManager @Inject constructor(
             }
 
             context.contentResolver.openInputStream(uri)?.use { input ->
-                unzipSafely(input, tempDir)
+                unzipSafely(input, tempDir, isCancelled = isCancelled, onProgress = onProgress)
             } ?: throw IOException("Unable to read archive stream")
 
             // Handle nested .mcpack inside .mcaddon
             tempDir.listFiles()?.filter { it.isFile && (it.name.endsWith(".mcpack", true) || it.name.endsWith(".zip", true)) }
                 ?.forEach { nested ->
+                    if (isCancelled()) throw IOException("Archive import cancelled by user")
                     val subDir = File(tempDir, nested.nameWithoutExtension)
-                    nested.inputStream().use { unzipSafely(it, subDir) }
+                    nested.inputStream().use { unzipSafely(it, subDir, isCancelled = isCancelled, onProgress = onProgress) }
                     nested.delete()
                 }
 
