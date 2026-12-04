@@ -1,0 +1,14 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Minecraft mcfunction",
+  "scopeName": "source.mcfunction",
+  "patterns": [
+    { "match": "^\\s*#.*$", "name": "comment.line.number-sign.mcfunction" },
+    { "match": "^\\s*/?(execute|summon|give|tp|teleport|kill|effect|particle|playsound|stopsound|scoreboard|tag|setblock|fill|clone|function|schedule|title|tellraw|say|gamemode|gamerule|event|damage|replaceitem|clear|tickingarea)\\b", "name": "keyword.control.mcfunction" },
+    { "match": "\\b(as|at|in|positioned|rotated|facing|anchored|align|if|unless|run)\\b", "name": "support.type.subcommand.mcfunction" },
+    { "match": "@[aespr](\\[[^\\]]*\\])?", "name": "variable.parameter.selector.mcfunction" },
+    { "match": "[~^]-?[0-9]*(\\.[0-9]+)?", "name": "constant.numeric.coord.mcfunction" },
+    { "match": "\\b[a-z0-9_]+:[a-z0-9_./-]+\\b", "name": "string.unquoted.identifier.mcfunction" },
+    { "match": "\\b-?[0-9]+(\\.[0-9]+)?\\b", "name": "constant.numeric.mcfunction" }
+  ]
+}

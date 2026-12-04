@@ -1,5 +1,6 @@
 package com.example.ui.editor
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.database.BookmarkDao
@@ -7,6 +8,7 @@ import com.example.core.database.EditorBookmarkEntity
 import com.example.core.datastore.SavedEditorSession
 import com.example.core.datastore.SavedEditorTabState
 import com.example.core.datastore.SettingsDataStore
+import com.example.core.model.AddonProject
 import com.example.core.model.AiDiagnosticsState
 import com.example.core.model.AiMessage
 import com.example.core.model.AiMode
@@ -25,11 +27,18 @@ import com.example.data.validation.AddonValidator
 import com.example.data.validation.VersionConverter
 import com.example.data.workspace.ProjectWorkspaceManager
 import com.example.feature.editor.CodeIntelligence
+import com.example.feature.editor.CursorMetricsSnapshot
 import com.example.feature.editor.EditorDiffHelper
 import com.example.feature.editor.EditorOperations
 import com.example.feature.editor.LargeTextDocument
+import com.example.feature.editor.SearchMatch
+import com.example.feature.editor.SoraFileStreamer
+import com.example.feature.editor.SoraTabPool
+import com.example.feature.editor.SoraTabSession
 import com.example.ui.StudioSharedState
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
+import io.github.rosemoe.sora.text.Content
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -56,6 +65,7 @@ import javax.inject.Inject
 @OptIn(ExperimentalCoroutinesApi::class)
 @HiltViewModel
 class EditorViewModel @Inject constructor(
+    @ApplicationContext private val context: Context,
     private val workspaceManager: ProjectWorkspaceManager,
     private val validator: AddonValidator,
     private val versionConverter: VersionConverter,
@@ -81,13 +91,28 @@ class EditorViewModel @Inject constructor(
     )
     val diagnosticsFlow: StateFlow<AiDiagnosticsState?> = orchestrator.diagnosticsFlow
 
-    private val documents = HashMap<String, LargeTextDocument>()
+    private val recoveryDir: File by lazy {
+        File(context.cacheDir, "editor_eviction_recovery").apply { mkdirs() }
+    }
+    private val tabPool = SoraTabPool(maxCachedSessions = 5).apply {
+        onEvict = { evicted ->
+            if (evicted.isDirty && evicted.file != null) {
+                // Flush unsaved edits to cache recovery file asynchronously on eviction so RAM stays flat
+                val recoveryFile = recoveryFileFor(evicted.relativePath)
+                viewModelScope.launch(Dispatchers.IO) {
+                    SoraFileStreamer.saveAtomically(evicted, recoveryFile)
+                }
+            }
+        }
+    }
+
     private val navBackStack = ArrayDeque<NavLocation>()
     private val navForwardStack = ArrayDeque<NavLocation>()
     private var currentNavLocation: NavLocation? = null
 
     private var fileLoadJob: Job? = null
     private var autoSaveJob: Job? = null
+    private var cursorIntelJob: Job? = null
     private var largeSearchJob: Job? = null
     private var ghostJob: Job? = null
     private var aiJob: Job? = null
@@ -118,7 +143,7 @@ class EditorViewModel @Inject constructor(
             sharedState.activeProjectFlow.collect { proj ->
                 val changed = _uiState.value.activeProject?.id != proj?.id
                 if (changed) {
-                    closeAllDocuments()
+                    closeAllSessions()
                     navBackStack.clear(); navForwardStack.clear(); currentNavLocation = null
                     _uiState.update { s ->
                         EditorUiState(
@@ -148,10 +173,7 @@ class EditorViewModel @Inject constructor(
         }
 
         viewModelScope.launch {
-            combine(
-                sharedState.activeProjectFlow,
-                _uiState
-            ) { proj, st ->
+            combine(sharedState.activeProjectFlow, _uiState) { proj, st ->
                 val rel = st.activeTab?.relativePath
                 if (proj != null && rel != null) "file:${proj.id}:$rel" else "file:global"
             }.distinctUntilChanged()
@@ -173,19 +195,45 @@ class EditorViewModel @Inject constructor(
         }
     }
 
-    fun getDocument(relativePath: String): LargeTextDocument? = documents[relativePath]
+    fun getSession(relativePath: String): SoraTabSession? = tabPool.get(relativePath)
 
-    private suspend fun restoreOrOpenDefaultFiles(proj: com.example.core.model.AddonProject) {
+    fun readActiveFullTextIfSafe(): String? {
+        val tab = _uiState.value.activeTab ?: return null
+        return tabPool.get(tab.relativePath)?.readFullTextIfSafe()
+    }
+
+    fun readActiveSelectedText(): String {
+        val tab = _uiState.value.activeTab ?: return ""
+        return tabPool.get(tab.relativePath)?.readSelectedText().orEmpty()
+    }
+
+    fun getCurrentIndent(): String {
+        val tab = _uiState.value.activeTab ?: return ""
+        return tabPool.get(tab.relativePath)?.getCurrentLineIndent().orEmpty()
+    }
+
+    private suspend fun restoreOrOpenDefaultFiles(proj: AddonProject) {
         val files = workspaceManager.listFiles(proj).filter { !it.isDirectory }
         _uiState.update { it.copy(projectFiles = files) }
         val saved = settingsDataStore.editorSessionsFlow.first()[proj.id]
         val validSaved = saved?.tabs?.filter { t -> files.any { it.relativePath == t.relativePath } }.orEmpty()
         if (validSaved.isNotEmpty()) {
-            validSaved.forEach { t ->
-                openFileInternal(proj, t.relativePath, t.scrollLine.coerceAtLeast(1), select = false, pushHistory = false)
+            val idxToSelect = (saved?.activeIndex ?: 0).coerceIn(0, validSaved.lastIndex)
+            // Keep metadata tabs lightweight and only hydrate active tab on startup to avoid loading 30 buffers at launch
+            val placeholderTabs = validSaved.map { t ->
+                val f = runCatching { workspaceManager.resolveSafe(proj, t.relativePath) }.getOrNull()
+                EditorTab(
+                    relativePath = t.relativePath,
+                    targetLine = t.scrollLine.coerceAtLeast(1),
+                    fileSizeBytes = f?.length() ?: 0L,
+                    isLargeFileMode = (f?.length() ?: 0L) > settingsFlow.value.largeFileThresholdBytes
+                )
             }
-            val activeIdx = (saved?.activeIndex ?: 0).coerceIn(0, _uiState.value.tabs.lastIndex)
-            if (activeIdx >= 0) selectTab(activeIdx)
+            _uiState.update { it.copy(tabs = placeholderTabs, activeTabIndex = idxToSelect) }
+            val chosen = placeholderTabs.getOrNull(idxToSelect)
+            if (chosen != null) {
+                openFileInternal(proj, chosen.relativePath, chosen.targetLine, select = true, pushHistory = false)
+            }
         } else {
             val defaultFile = files.firstOrNull { it.relativePath.endsWith("manifest.json") }
                 ?: files.firstOrNull { it.fileType == FileType.JSON || it.fileType == FileType.SCRIPT }
@@ -196,11 +244,15 @@ class EditorViewModel @Inject constructor(
     fun openFile(relativePath: String, line: Int = 1, pushHistory: Boolean = true) {
         val proj = _uiState.value.activeProject ?: return
         val existingIdx = _uiState.value.tabs.indexOfFirst { it.relativePath == relativePath }
-        if (existingIdx >= 0) {
+        val existingSession = tabPool.get(relativePath)
+        if (existingIdx >= 0 && existingSession != null) {
             if (pushHistory) pushNavLocation(relativePath, line)
             _uiState.update { state ->
                 val updated = state.tabs.toMutableList()
-                updated[existingIdx] = updated[existingIdx].copy(targetLine = line)
+                updated[existingIdx] = updated[existingIdx].copy(
+                    targetLine = line.coerceAtLeast(1),
+                    cursorLine = line.coerceAtLeast(1)
+                )
                 state.copy(tabs = updated, activeTabIndex = existingIdx)
             }
             sharedState.updateActiveEditorPath(relativePath)
@@ -215,7 +267,7 @@ class EditorViewModel @Inject constructor(
     }
 
     private suspend fun openFileInternal(
-        proj: com.example.core.model.AddonProject,
+        proj: AddonProject,
         relativePath: String,
         line: Int,
         select: Boolean,
@@ -223,37 +275,85 @@ class EditorViewModel @Inject constructor(
     ) {
         val file = runCatching { workspaceManager.resolveSafe(proj, relativePath) }.getOrNull() ?: return
         if (!file.exists() || !file.isFile) return
-        _uiState.update { it.copy(loadingFilePath = relativePath, loadingProgress = 0.05f) }
+        _uiState.update { it.copy(loadingFilePath = relativePath, loadingProgress = 0.03f) }
         val settings = settingsFlow.value
-        val doc = LargeTextDocument.openFileStreamed(
-            file = file,
-            largeFileThresholdBytes = settings.largeFileThresholdBytes,
-            onProgress = { pct -> _uiState.update { it.copy(loadingProgress = pct) } }
-        )
-        documents[relativePath]?.close()
-        documents[relativePath] = doc
-        val detectedEol = detectFileEol(file) ?: settings.defaultEol
-        val previewContent = if (doc.isLargeFileMode && doc.fileSizeBytes > 2 * 1024 * 1024L) {
-            doc.exportFullTextIfSmall()
-        } else {
-            doc.exportFullTextIfSmall()
+        val charset = if (settings.defaultEncoding == "UTF-16") StandardCharsets.UTF_16 else StandardCharsets.UTF_8
+
+        val recoveryFile = recoveryFileFor(relativePath)
+        val sourceFile = if (recoveryFile.exists()) recoveryFile else file
+
+        val session = runCatching {
+            SoraFileStreamer.openStreamed(
+                file = sourceFile,
+                relativePath = relativePath,
+                charset = charset,
+                largeFileThresholdBytes = settings.largeFileThresholdBytes,
+                onProgress = { pct -> _uiState.update { it.copy(loadingProgress = pct) } }
+            )
+        }.getOrElse { err ->
+            if (err is kotlinx.coroutines.CancellationException) throw err
+            _uiState.update {
+                it.copy(
+                    loadingFilePath = null,
+                    loadingProgress = 0f,
+                    statusMessage = "Failed to open $relativePath: ${err.message}"
+                )
+            }
+            return
         }
+
+        val finalSession = if (recoveryFile.exists()) {
+            // Re-point session back to the real workspace file and mark dirty so user can save recovered edits
+            SoraTabSession(
+                relativePath = relativePath,
+                file = file,
+                fileSizeBytes = file.length(),
+                content = session.content,
+                largeDocument = session.largeDocument,
+                windowStartLine0 = session.windowStartLine0,
+                windowLineCount = session.windowLineCount,
+                isWindowedLargeMode = session.isWindowedLargeMode,
+                isDirty = true,
+                eol = session.eol,
+                encoding = session.encoding,
+                isLargeFileMode = session.isLargeFileMode
+            ).also {
+                recoveryFile.delete()
+            }
+        } else {
+            session
+        }
+        finalSession.cursorLine1 = line.coerceAtLeast(1)
+        tabPool.put(finalSession)
+
         val newTab = EditorTab(
             relativePath = relativePath,
-            content = previewContent,
+            isDirty = finalSession.isDirty,
             targetLine = line.coerceAtLeast(1),
-            eol = detectedEol,
-            encoding = settings.defaultEncoding,
-            isLargeFileMode = doc.isLargeFileMode,
-            fileSizeBytes = doc.fileSizeBytes,
-            lineCount = doc.lineCount
+            cursorLine = line.coerceAtLeast(1),
+            eol = finalSession.eol,
+            encoding = finalSession.encoding,
+            isLargeFileMode = finalSession.isLargeFileMode,
+            fileSizeBytes = finalSession.fileSizeBytes,
+            lineCount = finalSession.totalLineCount,
+            documentVersion = finalSession.documentVersion
         )
         if (pushHistory) pushNavLocation(relativePath, line)
         _uiState.update { state ->
-            val nextTabs = state.tabs + newTab
+            val existingIdx = state.tabs.indexOfFirst { it.relativePath == relativePath }
+            val nextTabs = state.tabs.toMutableList()
+            val targetIdx = if (existingIdx >= 0) {
+                nextTabs[existingIdx] = newTab
+                existingIdx
+            } else {
+                nextTabs.add(newTab)
+                nextTabs.lastIndex
+            }
             state.copy(
                 tabs = nextTabs,
-                activeTabIndex = if (select || state.activeTabIndex < 0) nextTabs.lastIndex else state.activeTabIndex,
+                activeTabIndex = if (select || state.activeTabIndex < 0) targetIdx else state.activeTabIndex,
+                activeCursorLine = newTab.cursorLine,
+                activeCursorColumn = 1,
                 loadingFilePath = null,
                 loadingProgress = 1f
             )
@@ -269,10 +369,22 @@ class EditorViewModel @Inject constructor(
     }
 
     fun selectTab(index: Int) {
-        if (index !in _uiState.value.tabs.indices) return
-        val tab = _uiState.value.tabs[index]
-        pushNavLocation(tab.relativePath, tab.targetLine)
-        _uiState.update { it.copy(activeTabIndex = index, collapsedLines = emptySet(), ghostSuggestion = null) }
+        val tab = _uiState.value.tabs.getOrNull(index) ?: return
+        val session = tabPool.get(tab.relativePath)
+        if (session == null) {
+            // Re-hydrate lazily if tab was evicted from LRU pool
+            openFile(tab.relativePath, tab.cursorLine.coerceAtLeast(1), pushHistory = true)
+            return
+        }
+        pushNavLocation(tab.relativePath, tab.cursorLine)
+        _uiState.update {
+            it.copy(
+                activeTabIndex = index,
+                activeCursorLine = tab.cursorLine,
+                activeCursorColumn = tab.cursorColumn,
+                ghostSuggestion = null
+            )
+        }
         sharedState.updateActiveEditorPath(tab.relativePath)
         persistSession()
         refreshFileIntelligence()
@@ -283,16 +395,37 @@ class EditorViewModel @Inject constructor(
     fun closeTab(index: Int) {
         val state = _uiState.value
         val tab = state.tabs.getOrNull(index) ?: return
-        if (tab.isDirty) saveTab(index)
-        documents.remove(tab.relativePath)?.close()
+        val session = tabPool.get(tab.relativePath)
+        val proj = state.activeProject
+        if (tab.isDirty && session != null && proj != null) {
+            val targetFile = runCatching { workspaceManager.resolveSafe(proj, tab.relativePath) }.getOrNull()
+            if (targetFile != null) {
+                viewModelScope.launch(Dispatchers.IO) {
+                    SoraFileStreamer.saveAtomically(session, targetFile)
+                    tabPool.remove(tab.relativePath)
+                    recoveryFileFor(tab.relativePath).delete()
+                }
+            } else {
+                tabPool.remove(tab.relativePath)
+            }
+        } else {
+            tabPool.remove(tab.relativePath)
+            recoveryFileFor(tab.relativePath).delete()
+        }
+
         val nextTabs = state.tabs.toMutableList().apply { removeAt(index) }
         val nextActive = when {
             nextTabs.isEmpty() -> -1
+            state.activeTabIndex > index -> state.activeTabIndex - 1
             state.activeTabIndex >= nextTabs.size -> nextTabs.lastIndex
             else -> state.activeTabIndex
         }
         _uiState.update { it.copy(tabs = nextTabs, activeTabIndex = nextActive) }
-        sharedState.updateActiveEditorPath(nextTabs.getOrNull(nextActive)?.relativePath)
+        val nextActiveTab = nextTabs.getOrNull(nextActive)
+        sharedState.updateActiveEditorPath(nextActiveTab?.relativePath)
+        if (nextActiveTab != null && tabPool.get(nextActiveTab.relativePath) == null && proj != null) {
+            openFile(nextActiveTab.relativePath, nextActiveTab.cursorLine)
+        }
         persistSession()
     }
 
@@ -300,132 +433,182 @@ class EditorViewModel @Inject constructor(
         val state = _uiState.value
         val idx = state.activeTabIndex
         val tab = state.activeTab ?: return
-        if (tab.fileSizeBytes > LargeTextDocument.IN_MEMORY_THRESHOLD_BYTES) {
-            _uiState.update { it.copy(statusMessage = "Files over 2 MB stay in paged Large File Mode for memory safety.") }
+        val session = tabPool.get(tab.relativePath)
+        if (session?.isWindowedLargeMode == true) {
+            _uiState.update { it.copy(statusMessage = "Files exceeding heap headroom remain in Paged Window Mode for memory safety.") }
             return
         }
         val nextOverride = !tab.effectiveLargeFileMode
+        session?.manualLargeFileOverride = nextOverride
         val updated = tab.copy(manualLargeFileOverride = nextOverride)
         val nextTabs = state.tabs.toMutableList().apply { set(idx, updated) }
         _uiState.update { it.copy(tabs = nextTabs) }
+        refreshFileIntelligence()
     }
 
-    fun updateActiveContent(newContent: String, cursorPos: Int = newContent.length) {
+    fun loadWindowChunk(startLine0: Int) {
+        val tab = _uiState.value.activeTab ?: return
+        val session = tabPool.get(tab.relativePath) ?: return
+        val idx = _uiState.value.activeTabIndex
+        viewModelScope.launch {
+            session.loadWindow(startLine0)
+            session.documentVersion++
+            _uiState.update { s ->
+                val list = s.tabs.toMutableList()
+                if (idx in list.indices) {
+                    list[idx] = list[idx].copy(
+                        targetLine = 1,
+                        documentVersion = session.documentVersion
+                    )
+                }
+                s.copy(tabs = list, statusMessage = "Loaded lines ${session.windowStartLine0 + 1}..${session.windowStartLine0 + session.windowLineCount}")
+            }
+        }
+    }
+
+    /**
+     * Invoked from Sora [io.github.rosemoe.sora.event.ContentChangeEvent] with ONLY lightweight counters.
+     * Never copies or hoists full document text into Compose state.
+     */
+    fun onEditorContentMutated(lineCount: Int, canUndo: Boolean, canRedo: Boolean) {
         val state = _uiState.value
         val idx = state.activeTabIndex
         val tab = state.tabs.getOrNull(idx) ?: return
-        if (tab.content == newContent) return
-        val doc = documents[tab.relativePath]
-        doc?.replaceAllInMemoryOrDirty(newContent)
-        val lineCnt = doc?.lineCount ?: (newContent.count { it == '\n' } + 1)
-        val updated = tab.copy(
-            content = newContent,
-            isDirty = true,
-            cursorOffset = cursorPos,
-            lineCount = lineCnt,
-            documentVersion = tab.documentVersion + 1
-        )
-        val nextTabs = state.tabs.toMutableList().apply { set(idx, updated) }
-        val prefix = extractCurrentWord(newContent, cursorPos)
-        val suggestions = codeIntelligence.suggestionsForPrefix(prefix, state.activeProject)
+        val session = tabPool.get(tab.relativePath)
+        session?.isDirty = true
+        val effectiveLines = if (session?.isWindowedLargeMode == true) session.totalLineCount else lineCount
+        val nextTabs = state.tabs.toMutableList().apply {
+            set(idx, tab.copy(isDirty = true, lineCount = effectiveLines))
+        }
         _uiState.update {
             it.copy(
                 tabs = nextTabs,
-                suggestions = suggestions,
-                canUndo = doc?.canUndo ?: false,
-                canRedo = doc?.canRedo ?: false,
+                canUndo = canUndo,
+                canRedo = canRedo,
                 ghostSuggestion = null
             )
         }
         scheduleAutoSaveAndLint(idx)
-        scheduleGhostSuggestion(newContent, cursorPos)
+        scheduleGhostSuggestion()
     }
 
-    fun updateLargeLine(lineIndex: Int, newLine: String) {
+    fun onCursorMetricsChanged(snapshot: CursorMetricsSnapshot) {
         val state = _uiState.value
         val idx = state.activeTabIndex
         val tab = state.tabs.getOrNull(idx) ?: return
-        val doc = documents[tab.relativePath] ?: return
-        doc.updateLine(lineIndex, newLine, recordUndo = true)
-        val updated = tab.copy(
-            content = if (tab.fileSizeBytes <= LargeTextDocument.IN_MEMORY_THRESHOLD_BYTES) doc.exportFullTextIfSmall() else tab.content,
-            isDirty = true,
-            targetLine = lineIndex + 1,
-            documentVersion = tab.documentVersion + 1
+        val session = tabPool.get(tab.relativePath)
+        session?.cursorLine1 = snapshot.line1
+        session?.cursorColumn1 = snapshot.column1
+
+        val nextTabs = state.tabs.toMutableList()
+        nextTabs[idx] = tab.copy(
+            cursorLine = snapshot.line1,
+            cursorColumn = snapshot.column1,
+            selectionLength = snapshot.selectionLength,
+            lineCount = if (session?.isWindowedLargeMode == true) session.totalLineCount else snapshot.lineCount
         )
-        val nextTabs = state.tabs.toMutableList().apply { set(idx, updated) }
-        _uiState.update { it.copy(tabs = nextTabs, canUndo = doc.canUndo, canRedo = doc.canRedo) }
-        scheduleAutoSaveAndLint(idx)
+        val doc = EditorOperations.lookupQuickDoc(snapshot.wordUnderCursor)
+        val suggestions = if (!tab.effectiveLargeFileMode && snapshot.wordUnderCursor.length >= 2) {
+            codeIntelligence.suggestionsForPrefix(snapshot.wordUnderCursor, state.activeProject)
+        } else {
+            emptyList()
+        }
+        _uiState.update {
+            it.copy(
+                tabs = nextTabs,
+                activeCursorLine = snapshot.line1,
+                activeCursorColumn = snapshot.column1,
+                activeSelectionLength = snapshot.selectionLength,
+                quickDocInfo = doc,
+                suggestions = suggestions
+            )
+        }
+
+        if (!tab.effectiveLargeFileMode && session != null && session.content.length <= 512_000) {
+            cursorIntelJob?.cancel()
+            cursorIntelJob = viewModelScope.launch(Dispatchers.Default) {
+                delay(120)
+                val full = session.readFullTextIfSafe(512_000) ?: return@launch
+                val bc = EditorOperations.computeBreadcrumb(full, snapshot.line1, tab.fileType)
+                _uiState.update { it.copy(breadcrumb = bc) }
+            }
+        } else {
+            _uiState.update { it.copy(breadcrumb = "Ln ${snapshot.line1}, Col ${snapshot.column1}") }
+        }
     }
 
-    fun undoActive() {
+    fun updateFirstVisibleLine(firstVisibleLine1: Int) {
+        val tab = _uiState.value.activeTab ?: return
+        if (tab.effectiveLargeFileMode) return
+        val session = tabPool.get(tab.relativePath) ?: return
+        val text = session.readFullTextIfSafe(256_000) ?: return
+        val sticky = EditorOperations.computeStickyScopeHeader(text, firstVisibleLine1, tab.fileType)
+        if (sticky != _uiState.value.stickyScopeHeader) {
+            _uiState.update { it.copy(stickyScopeHeader = sticky) }
+        }
+    }
+
+    fun replaceActiveBufferText(newText: String, controller: SoraEditorController?) {
         val state = _uiState.value
         val idx = state.activeTabIndex
-        val tab = state.tabs.getOrNull(idx) ?: return
-        val doc = documents[tab.relativePath] ?: return
-        val restoredLine = doc.undo() ?: return
-        val refreshed = if (tab.fileSizeBytes <= LargeTextDocument.IN_MEMORY_THRESHOLD_BYTES) doc.exportFullTextIfSmall() else tab.content
-        val nextTabs = state.tabs.toMutableList().apply {
-            set(idx, tab.copy(content = refreshed, isDirty = true, lineCount = doc.lineCount, targetLine = restoredLine + 1, documentVersion = tab.documentVersion + 1))
+        val tab = state.activeTab ?: return
+        val session = tabPool.get(tab.relativePath)
+        if (controller != null && controller.boundPath == tab.relativePath) {
+            controller.replaceWholeContent(newText)
+        } else if (session != null) {
+            session.content = Content(newText)
+            session.documentVersion++
+            session.isDirty = true
+            val nextTabs = state.tabs.toMutableList().apply {
+                set(idx, tab.copy(isDirty = true, lineCount = session.content.lineCount, documentVersion = session.documentVersion))
+            }
+            _uiState.update { it.copy(tabs = nextTabs) }
         }
-        _uiState.update { it.copy(tabs = nextTabs, canUndo = doc.canUndo, canRedo = doc.canRedo) }
         refreshFileIntelligence()
     }
 
-    fun redoActive() {
-        val state = _uiState.value
-        val idx = state.activeTabIndex
-        val tab = state.tabs.getOrNull(idx) ?: return
-        val doc = documents[tab.relativePath] ?: return
-        val restoredLine = doc.redo() ?: return
-        val refreshed = if (tab.fileSizeBytes <= LargeTextDocument.IN_MEMORY_THRESHOLD_BYTES) doc.exportFullTextIfSmall() else tab.content
-        val nextTabs = state.tabs.toMutableList().apply {
-            set(idx, tab.copy(content = refreshed, isDirty = true, lineCount = doc.lineCount, targetLine = restoredLine + 1, documentVersion = tab.documentVersion + 1))
-        }
-        _uiState.update { it.copy(tabs = nextTabs, canUndo = doc.canUndo, canRedo = doc.canRedo) }
-        refreshFileIntelligence()
-    }
+    fun saveActiveFile(controller: SoraEditorController? = null) = saveTab(_uiState.value.activeTabIndex, controller)
 
-    fun saveActiveFile() = saveTab(_uiState.value.activeTabIndex)
-
-    private fun saveTab(idx: Int) {
+    private fun saveTab(idx: Int, controller: SoraEditorController? = null) {
         val proj = _uiState.value.activeProject ?: return
         val tab = _uiState.value.tabs.getOrNull(idx) ?: return
+        val session = tabPool.get(tab.relativePath) ?: return
         viewModelScope.launch {
-            var currentTab = tab
-            if (settingsFlow.value.formatOnSave && !currentTab.effectiveLargeFileMode) {
-                val formatted = when (currentTab.fileType) {
-                    FileType.JSON, FileType.MODEL -> codeIntelligence.formatJson(currentTab.content).getOrNull()
-                    FileType.SCRIPT -> codeIntelligence.formatJavaScript(currentTab.content)
-                    else -> null
+            if (settingsFlow.value.formatOnSave && !tab.effectiveLargeFileMode) {
+                val raw = session.readFullTextIfSafe()
+                if (raw != null) {
+                    val formatted = when (tab.fileType) {
+                        FileType.JSON, FileType.MODEL -> codeIntelligence.formatJson(raw).getOrNull()
+                        FileType.SCRIPT -> codeIntelligence.formatJavaScript(raw)
+                        else -> null
+                    }
+                    if (formatted != null && formatted != raw) {
+                        replaceActiveBufferText(formatted, controller)
+                    }
                 }
-                if (formatted != null && formatted != currentTab.content) {
-                    documents[currentTab.relativePath]?.replaceAllInMemoryOrDirty(formatted)
-                    currentTab = currentTab.copy(content = formatted, documentVersion = currentTab.documentVersion + 1)
+            }
+            val targetFile = workspaceManager.resolveSafe(proj, tab.relativePath)
+            val eolStr = if (tab.eol == "CRLF") "\r\n" else "\n"
+            val charset: Charset = if (tab.encoding == "UTF-16") StandardCharsets.UTF_16 else StandardCharsets.UTF_8
+            SoraFileStreamer.saveAtomically(session, targetFile, eolStr, charset).onSuccess {
+                recoveryFileFor(tab.relativePath).delete()
+                _uiState.update { s ->
+                    val list = s.tabs.toMutableList()
+                    if (idx in list.indices) list[idx] = list[idx].copy(isDirty = false)
+                    s.copy(tabs = list, statusMessage = "Saved ${tab.fileName} (${tab.eol} • ${tab.encoding})")
                 }
+                persistSession()
+                refreshFileIntelligence()
+            }.onFailure { err ->
+                _uiState.update { it.copy(statusMessage = "Save failed: ${err.message}") }
             }
-            val targetFile = workspaceManager.resolveSafe(proj, currentTab.relativePath)
-            val eolStr = if (currentTab.eol == "CRLF") "\r\n" else "\n"
-            val charset: Charset = if (currentTab.encoding == "UTF-16") StandardCharsets.UTF_16 else StandardCharsets.UTF_8
-            val doc = documents[currentTab.relativePath]
-            if (doc != null) {
-                doc.saveToFile(targetFile, eolStr, charset)
-            } else {
-                workspaceManager.writeText(proj, currentTab.relativePath, currentTab.content.replace("\n", eolStr))
-            }
-            _uiState.update { s ->
-                val list = s.tabs.toMutableList()
-                if (idx in list.indices) list[idx] = currentTab.copy(isDirty = false)
-                s.copy(tabs = list, statusMessage = "Saved ${currentTab.fileName} (${currentTab.eol} • ${currentTab.encoding})")
-            }
-            persistSession()
-            refreshFileIntelligence()
         }
     }
 
     fun setTabEol(eol: String) {
         val idx = _uiState.value.activeTabIndex
         val tab = _uiState.value.tabs.getOrNull(idx) ?: return
+        tabPool.get(tab.relativePath)?.apply { this.eol = eol; isDirty = true }
         _uiState.update { s ->
             val list = s.tabs.toMutableList().apply { set(idx, tab.copy(eol = eol, isDirty = true)) }
             s.copy(tabs = list)
@@ -435,68 +618,77 @@ class EditorViewModel @Inject constructor(
     fun setTabEncoding(encoding: String) {
         val idx = _uiState.value.activeTabIndex
         val tab = _uiState.value.tabs.getOrNull(idx) ?: return
+        tabPool.get(tab.relativePath)?.apply { this.encoding = encoding; isDirty = true }
         _uiState.update { s ->
             val list = s.tabs.toMutableList().apply { set(idx, tab.copy(encoding = encoding, isDirty = true)) }
             s.copy(tabs = list)
         }
     }
 
-    fun formatActiveFile() {
+    fun formatActiveFile(controller: SoraEditorController? = null) {
         val tab = _uiState.value.activeTab ?: return
-        if (tab.fileSizeBytes > LargeTextDocument.IN_MEMORY_THRESHOLD_BYTES) {
+        val content = readActiveFullTextIfSafe() ?: run {
             _uiState.update { it.copy(statusMessage = "Auto-format skipped for >2 MB files to preserve RAM") }
             return
         }
         when (tab.fileType) {
-            FileType.JSON, FileType.MODEL -> codeIntelligence.formatJson(tab.content).fold(
-                onSuccess = { updateActiveContent(it) },
+            FileType.JSON, FileType.MODEL -> codeIntelligence.formatJson(content).fold(
+                onSuccess = { replaceActiveBufferText(it, controller) },
                 onFailure = { _uiState.update { s -> s.copy(statusMessage = "Invalid JSON: ${it.message}") } }
             )
-            FileType.SCRIPT -> updateActiveContent(codeIntelligence.formatJavaScript(tab.content))
+            FileType.SCRIPT -> replaceActiveBufferText(codeIntelligence.formatJavaScript(content), controller)
             else -> _uiState.update { it.copy(statusMessage = "Formatting supported for JSON and JS") }
         }
     }
 
-    // --- Line & Block Ops (Part 6) ---
-    fun runLineOp(opName: String, lineIndex0: Int, endLine0: Int = lineIndex0) {
+    // --- Line & Block Ops ---
+    fun runLineOp(opName: String, lineIndex0: Int, endLine0: Int = lineIndex0, controller: SoraEditorController? = null) {
         val tab = _uiState.value.activeTab ?: return
-        if (tab.fileSizeBytes > LargeTextDocument.IN_MEMORY_THRESHOLD_BYTES) {
-            _uiState.update { it.copy(statusMessage = "Edit single lines directly in >2 MB Large File Mode") }
+        val content = readActiveFullTextIfSafe() ?: run {
+            _uiState.update { it.copy(statusMessage = "Full-file line transforms paused for >2 MB files") }
             return
         }
         val updated = when (opName) {
-            "up" -> EditorOperations.moveLineUp(tab.content, lineIndex0).first
-            "down" -> EditorOperations.moveLineDown(tab.content, lineIndex0).first
-            "dup" -> EditorOperations.duplicateLine(tab.content, lineIndex0)
-            "del" -> EditorOperations.deleteLine(tab.content, lineIndex0)
-            "join" -> EditorOperations.joinLines(tab.content, lineIndex0, (lineIndex0 + 1))
-            "comment" -> EditorOperations.toggleCommentLine(tab.content, lineIndex0, endLine0, tab.fileType)
-            "sort_asc" -> EditorOperations.sortLines(tab.content, lineIndex0, endLine0, true)
-            "trim" -> EditorOperations.trimTrailingWhitespace(tab.content)
-            else -> tab.content
+            "up" -> EditorOperations.moveLineUp(content, lineIndex0).first
+            "down" -> EditorOperations.moveLineDown(content, lineIndex0).first
+            "dup" -> EditorOperations.duplicateLine(content, lineIndex0)
+            "del" -> EditorOperations.deleteLine(content, lineIndex0)
+            "join" -> EditorOperations.joinLines(content, lineIndex0, lineIndex0 + 1)
+            "comment" -> EditorOperations.toggleCommentLine(content, lineIndex0, endLine0, tab.fileType)
+            "sort_asc" -> EditorOperations.sortLines(content, lineIndex0, endLine0, true)
+            "trim" -> EditorOperations.trimTrailingWhitespace(content)
+            else -> content
         }
-        updateActiveContent(updated)
+        if (updated != content) replaceActiveBufferText(updated, controller)
     }
 
-    fun applyBlockEdit(startLine1: Int, endLine1: Int, prefix: String, suffix: String, find: String, replace: String) {
-        val tab = _uiState.value.activeTab ?: return
-        var next = EditorOperations.applyPrefixSuffixBlock(tab.content, startLine1 - 1, endLine1 - 1, prefix, suffix)
+    fun applyBlockEdit(
+        startLine1: Int,
+        endLine1: Int,
+        prefix: String,
+        suffix: String,
+        find: String,
+        replace: String,
+        controller: SoraEditorController? = null
+    ) {
+        val content = readActiveFullTextIfSafe() ?: return
+        var next = EditorOperations.applyPrefixSuffixBlock(content, startLine1 - 1, endLine1 - 1, prefix, suffix)
         if (find.isNotEmpty()) {
             next = EditorOperations.replaceInLineRange(next, startLine1 - 1, endLine1 - 1, find, replace)
         }
-        updateActiveContent(next)
+        replaceActiveBufferText(next, controller)
     }
 
-    fun renameLocalIdentifier(oldName: String, newName: String) {
-        val tab = _uiState.value.activeTab ?: return
-        val next = EditorOperations.renameIdentifierInFile(tab.content, oldName, newName)
-        if (next != tab.content) {
-            updateActiveContent(next)
+    fun renameLocalIdentifier(oldName: String, newName: String, controller: SoraEditorController? = null) {
+        val content = readActiveFullTextIfSafe() ?: return
+        val next = EditorOperations.renameIdentifierInFile(content, oldName, newName)
+        if (next != content) {
+            replaceActiveBufferText(next, controller)
             _uiState.update { it.copy(statusMessage = "Renamed '$oldName' -> '$newName'") }
         }
     }
 
-    // --- Navigation History, Breadcrumb, Outline, Bookmarks, TODOs, Problems ---
+    // --- Navigation History, Bookmarks, TODOs, Problems ---
     private fun pushNavLocation(path: String, line: Int) {
         val loc = NavLocation(path, line.coerceAtLeast(1))
         currentNavLocation?.let { prev ->
@@ -524,32 +716,19 @@ class EditorViewModel @Inject constructor(
         _uiState.update { it.copy(canNavigateBack = navBackStack.isNotEmpty(), canNavigateForward = navForwardStack.isNotEmpty()) }
     }
 
-    fun onCursorPositionChanged(line1: Int, wordUnderCursor: String) {
-        val tab = _uiState.value.activeTab ?: return
-        val bc = if (!tab.effectiveLargeFileMode) EditorOperations.computeBreadcrumb(tab.content, line1, tab.fileType) else "Line $line1"
-        val doc = EditorOperations.lookupQuickDoc(wordUnderCursor)
-        _uiState.update { it.copy(activeCursorLine = line1, breadcrumb = bc, quickDocInfo = doc) }
-    }
-
-    fun updateFirstVisibleLine(firstVisibleLine1: Int) {
-        val tab = _uiState.value.activeTab ?: return
-        if (tab.effectiveLargeFileMode) return
-        val sticky = EditorOperations.computeStickyScopeHeader(tab.content, firstVisibleLine1, tab.fileType)
-        if (sticky != _uiState.value.stickyScopeHeader) {
-            _uiState.update { it.copy(stickyScopeHeader = sticky) }
-        }
-    }
-
     fun toggleBookmarkAt(line1: Int) {
         val proj = _uiState.value.activeProject ?: return
         val tab = _uiState.value.activeTab ?: return
+        val session = tabPool.get(tab.relativePath)
         viewModelScope.launch {
             val existing = _uiState.value.bookmarks.firstOrNull { it.relativePath == tab.relativePath && it.line == line1 }
             if (existing != null) {
                 bookmarkDao.deleteById(existing.id)
                 _uiState.update { it.copy(statusMessage = "Removed bookmark at L$line1") }
             } else {
-                val preview = documents[tab.relativePath]?.getLine(line1 - 1, 60)?.trim().orEmpty()
+                val preview = session?.let {
+                    runCatching { it.content.getLineString((line1 - 1).coerceIn(0, (it.content.lineCount - 1).coerceAtLeast(0))) }.getOrNull()
+                }?.trim()?.take(60).orEmpty()
                 bookmarkDao.upsert(
                     EditorBookmarkEntity(
                         id = "${proj.id}_${tab.relativePath}_$line1",
@@ -580,16 +759,36 @@ class EditorViewModel @Inject constructor(
         }
     }
 
-    // --- Search & JSON Tools & Compare ---
+    // --- Large-File Streamed Search & Project Search & JSON Tools ---
     fun searchInActiveLargeFile(query: String, useRegex: Boolean) {
-        val doc = _uiState.value.activeTab?.let { documents[it.relativePath] } ?: return
+        val tab = _uiState.value.activeTab ?: return
+        val session = tabPool.get(tab.relativePath) ?: return
         largeSearchJob?.cancel()
-        largeSearchJob = viewModelScope.launch {
+        largeSearchJob = viewModelScope.launch(Dispatchers.IO) {
             _uiState.update { it.copy(isSearchingLargeFile = true, largeSearchMatches = emptyList()) }
-            val acc = mutableListOf<com.example.feature.editor.SearchMatch>()
-            doc.searchCancellable(query, useRegex).collect { batch ->
-                acc += batch
-                _uiState.update { it.copy(largeSearchMatches = acc.toList()) }
+            val largeDoc = session.largeDocument
+            if (largeDoc != null) {
+                val acc = mutableListOf<SearchMatch>()
+                largeDoc.searchCancellable(query, useRegex).collect { batch ->
+                    acc += batch
+                    _uiState.update { it.copy(largeSearchMatches = acc.toList()) }
+                }
+            } else {
+                val acc = mutableListOf<SearchMatch>()
+                val rx = if (useRegex) runCatching { Regex(query) }.getOrNull() else null
+                val content = session.content
+                for (i in 0 until content.lineCount) {
+                    val line = content.getLineString(i)
+                    val range = if (rx != null) rx.find(line)?.range else {
+                        val p = line.indexOf(query, ignoreCase = true)
+                        if (p >= 0) p until (p + query.length) else null
+                    }
+                    if (range != null) {
+                        acc += SearchMatch(tab.relativePath, i + 1, line.trim().take(120), range)
+                        if (acc.size >= 300) break
+                    }
+                }
+                _uiState.update { it.copy(largeSearchMatches = acc) }
             }
             _uiState.update { it.copy(isSearchingLargeFile = false) }
         }
@@ -600,18 +799,6 @@ class EditorViewModel @Inject constructor(
         _uiState.update { it.copy(isSearchingLargeFile = false) }
     }
 
-    fun findAndReplaceInCurrent(find: String, replace: String, useRegex: Boolean, replaceAll: Boolean) {
-        val tab = _uiState.value.activeTab ?: return
-        if (find.isEmpty() || tab.fileSizeBytes > LargeTextDocument.IN_MEMORY_THRESHOLD_BYTES) return
-        val updated = if (useRegex) {
-            val rx = runCatching { Regex(find) }.getOrNull() ?: return
-            if (replaceAll) tab.content.replace(rx, replace) else tab.content.replaceFirst(rx, replace)
-        } else {
-            if (replaceAll) tab.content.replace(find, replace) else tab.content.replaceFirst(find, replace)
-        }
-        updateActiveContent(updated)
-    }
-
     fun searchAcrossProject(query: String, useRegex: Boolean) {
         val proj = _uiState.value.activeProject ?: return
         viewModelScope.launch(Dispatchers.IO) {
@@ -619,57 +806,50 @@ class EditorViewModel @Inject constructor(
         }
     }
 
-    fun replaceAcrossProject(query: String, replacement: String, useRegex: Boolean) {
+    fun replaceAcrossProject(query: String, replacement: String, useRegex: Boolean, controller: SoraEditorController? = null) {
         val proj = _uiState.value.activeProject ?: return
         viewModelScope.launch(Dispatchers.IO) {
             val count = codeIntelligence.replaceAcrossProject(proj, query, replacement, useRegex)
             _uiState.update { it.copy(statusMessage = "Replaced in $count file(s)") }
-            _uiState.value.activeTab?.let {
-                val fresh = workspaceManager.readText(proj, it.relativePath)
-                withContext(Dispatchers.Main) { updateActiveContent(fresh) }
+            _uiState.value.activeTab?.let { tab ->
+                val fresh = workspaceManager.readText(proj, tab.relativePath)
+                withContext(Dispatchers.Main) { replaceActiveBufferText(fresh, controller) }
             }
         }
     }
 
-    fun goToDefinition(symbol: String) {
-        val proj = _uiState.value.activeProject ?: return
-        val match = codeIntelligence.findDefinitionFile(proj, symbol)
-        if (match != null) openFile(match.filePath, match.line)
-        else _uiState.update { it.copy(statusMessage = "Definition not found for '$symbol'") }
-    }
-
     fun evaluateJsonPath(query: String) {
-        val tab = _uiState.value.activeTab ?: return
-        EditorOperations.evaluateJsonPath(tab.content, query).fold(
+        val raw = readActiveFullTextIfSafe() ?: return
+        EditorOperations.evaluateJsonPath(raw, query).fold(
             onSuccess = { out -> _uiState.update { it.copy(jsonPathResult = out) } },
             onFailure = { err -> _uiState.update { it.copy(jsonPathResult = "Error: ${err.message}") } }
         )
     }
 
-    fun sortJsonKeys() {
-        val tab = _uiState.value.activeTab ?: return
-        EditorOperations.sortJsonKeys(tab.content).fold(
-            onSuccess = { updateActiveContent(it); _uiState.update { s -> s.copy(statusMessage = "Sorted JSON keys A-Z") } },
+    fun sortJsonKeys(controller: SoraEditorController? = null) {
+        val raw = readActiveFullTextIfSafe() ?: return
+        EditorOperations.sortJsonKeys(raw).fold(
+            onSuccess = { replaceActiveBufferText(it, controller); _uiState.update { s -> s.copy(statusMessage = "Sorted JSON keys A-Z") } },
             onFailure = { _uiState.update { s -> s.copy(statusMessage = "Invalid JSON: ${it.message}") } }
         )
     }
 
-    fun minifyJson() {
-        val tab = _uiState.value.activeTab ?: return
-        EditorOperations.minifyJson(tab.content).fold(
-            onSuccess = { updateActiveContent(it); _uiState.update { s -> s.copy(statusMessage = "Minified JSON") } },
+    fun minifyJson(controller: SoraEditorController? = null) {
+        val raw = readActiveFullTextIfSafe() ?: return
+        EditorOperations.minifyJson(raw).fold(
+            onSuccess = { replaceActiveBufferText(it, controller); _uiState.update { s -> s.copy(statusMessage = "Minified JSON") } },
             onFailure = { _uiState.update { s -> s.copy(statusMessage = "Invalid JSON: ${it.message}") } }
         )
     }
 
-    fun convertActiveFormatVersion(target: MinecraftTargetVersion) {
+    fun convertActiveFormatVersion(target: MinecraftTargetVersion, controller: SoraEditorController? = null) {
         val proj = _uiState.value.activeProject ?: return
         viewModelScope.launch {
             val updated = versionConverter.migrateProjectToVersion(proj, target)
             _uiState.update { it.copy(statusMessage = "Migrated ${updated.size} file(s) to ${target.displayName}") }
             _uiState.value.activeTab?.let { tab ->
                 val fresh = workspaceManager.readText(proj, tab.relativePath)
-                updateActiveContent(fresh)
+                replaceActiveBufferText(fresh, controller)
             }
         }
     }
@@ -677,9 +857,10 @@ class EditorViewModel @Inject constructor(
     fun compareWithProjectFile(otherRelPath: String) {
         val proj = _uiState.value.activeProject ?: return
         val tab = _uiState.value.activeTab ?: return
+        val curText = readActiveFullTextIfSafe() ?: "(File > 2 MB — open in Paged Window Mode)"
         viewModelScope.launch {
             val otherText = workspaceManager.readText(proj, otherRelPath)
-            val lines = DiffEngine.computeLineDiff(otherText, tab.content)
+            val lines = DiffEngine.computeLineDiff(otherText, curText)
             _uiState.update { it.copy(compareDiff = CompareDiffState(otherRelPath, tab.relativePath, lines)) }
         }
     }
@@ -687,9 +868,10 @@ class EditorViewModel @Inject constructor(
     fun compareWithSnapshot(snapshotId: String) {
         val tab = _uiState.value.activeTab ?: return
         val snap = _uiState.value.snapshots.firstOrNull { it.id == snapshotId } ?: return
+        val curText = readActiveFullTextIfSafe() ?: "(File > 2 MB)"
         viewModelScope.launch {
             val old = historyManager.readSingleFileText(snap, tab.relativePath) ?: "(File did not exist in snapshot)"
-            val lines = DiffEngine.computeLineDiff(old, tab.content)
+            val lines = DiffEngine.computeLineDiff(old, curText)
             _uiState.update { it.copy(compareDiff = CompareDiffState("Snapshot: ${snap.label}", tab.relativePath, lines)) }
         }
     }
@@ -697,10 +879,11 @@ class EditorViewModel @Inject constructor(
     fun compareWithGitHead() {
         val proj = _uiState.value.activeProject ?: return
         val tab = _uiState.value.activeTab ?: return
+        val curText = readActiveFullTextIfSafe() ?: "(File > 2 MB)"
         viewModelScope.launch {
             gitHubRepository.fetchFileAtRemoteHead(proj, tab.relativePath).fold(
                 onSuccess = { headText ->
-                    val lines = DiffEngine.computeLineDiff(headText, tab.content)
+                    val lines = DiffEngine.computeLineDiff(headText, curText)
                     _uiState.update { it.copy(compareDiff = CompareDiffState("Git HEAD", tab.relativePath, lines)) }
                 },
                 onFailure = { err -> _uiState.update { it.copy(statusMessage = "Git HEAD compare failed: ${err.message}") } }
@@ -710,7 +893,7 @@ class EditorViewModel @Inject constructor(
 
     fun closeCompareDialog() = _uiState.update { it.copy(compareDiff = null) }
 
-    // --- Part 4: Editor AI Sheet, Selection Actions, Inline Diff Hunks, Ghost Text ---
+    // --- Editor AI Sheet & Inline Diff Preview ---
     fun openAiSheet() = _uiState.update { it.copy(showAiSheet = true, aiErrorMessage = null) }
     fun closeAiSheet() = _uiState.update { it.copy(showAiSheet = false) }
     fun dismissApiKeyGate() { pendingAiAction = null; _uiState.update { it.copy(showApiKeyGate = false) } }
@@ -744,6 +927,7 @@ class EditorViewModel @Inject constructor(
         }
         val proj = _uiState.value.activeProject
         val tab = _uiState.value.activeTab
+        val fileSnapshot = if (scope != EditorAiScope.SELECTION && tab != null) readActiveFullTextIfSafe() ?: selectionText else selectionText
         val chatScope = if (proj != null && tab != null) "file:${proj.id}:${tab.relativePath}" else "file:global"
         val wantsCodeRewrite = prompt.contains("Fix", true) || prompt.contains("Refactor", true) ||
             prompt.contains("Optimize", true) || prompt.contains("comment", true) ||
@@ -764,7 +948,7 @@ class EditorViewModel @Inject constructor(
                 project = if (scope == EditorAiScope.PROJECT) proj else null,
                 mode = if (wantsCodeRewrite) AiMode.EDIT else AiMode.CHAT,
                 activeFilePath = tab?.relativePath,
-                activeFileContent = if (scope != EditorAiScope.SELECTION && tab != null) tab.content else selectionText,
+                activeFileContent = fileSnapshot,
                 issues = _uiState.value.issues,
                 baseSystemPrompt = profile.systemPrompt
             )
@@ -787,10 +971,11 @@ class EditorViewModel @Inject constructor(
             orchestrator.saveMessage(
                 AiMessage(UUID.randomUUID().toString(), chatScope, "assistant", reply, profile.name, tokens, cost)
             )
-            if (wantsCodeRewrite && tab != null && !tab.effectiveLargeFileMode) {
+            val currentFileText = readActiveFullTextIfSafe()
+            if (wantsCodeRewrite && tab != null && !tab.effectiveLargeFileMode && currentFileText != null) {
                 val candidate = EditorDiffHelper.extractCodeBlockOrRaw(reply)
-                if (candidate.isNotBlank() && candidate != tab.content) {
-                    val diff = EditorDiffHelper.buildPendingDiff(tab.relativePath, prompt.take(48), tab.content, candidate)
+                if (candidate.isNotBlank() && candidate != currentFileText) {
+                    val diff = EditorDiffHelper.buildPendingDiff(tab.relativePath, prompt.take(48), currentFileText, candidate)
                     _uiState.update { it.copy(isAiBusy = false, pendingEditorDiff = diff) }
                     return@launch
                 }
@@ -807,28 +992,33 @@ class EditorViewModel @Inject constructor(
         }
     }
 
-    fun applyPendingDiff(acceptAll: Boolean) {
+    fun applyPendingDiff(acceptAll: Boolean, controller: SoraEditorController? = null) {
         val diff = _uiState.value.pendingEditorDiff ?: return
         val proj = _uiState.value.activeProject ?: return
         viewModelScope.launch {
             historyManager.createSnapshot(proj, "Auto before Editor AI diff (${diff.filePath.substringAfterLast('/')})", isAuto = true)
             val resultText = if (acceptAll) diff.newContent else EditorDiffHelper.applySelectedHunks(diff)
-            updateActiveContent(resultText)
+            replaceActiveBufferText(resultText, controller)
             _uiState.update { it.copy(pendingEditorDiff = null, statusMessage = "Applied AI diff to ${diff.filePath}") }
         }
     }
 
     fun dismissPendingDiff() = _uiState.update { it.copy(pendingEditorDiff = null) }
 
-    private fun scheduleGhostSuggestion(content: String, cursorPos: Int) {
+    private fun scheduleGhostSuggestion() {
         ghostJob?.cancel()
         if (!settingsFlow.value.inlineAiSuggestions) return
+        val tab = _uiState.value.activeTab ?: return
+        if (tab.effectiveLargeFileMode) return
         val profile = _uiState.value.activeProfile ?: return
         if (!orchestrator.hasRequiredApiKey(profile)) return
+        val session = tabPool.get(tab.relativePath) ?: return
         ghostJob = viewModelScope.launch {
             delay(850)
-            val safe = cursorPos.coerceIn(0, content.length)
-            val snippetBefore = content.substring((safe - 500).coerceAtLeast(0), safe)
+            val content = session.content
+            val cursorIdx = content.cursor.left.coerceIn(0, content.length)
+            val start = (cursorIdx - 500).coerceAtLeast(0)
+            val snippetBefore = content.subSequence(start, cursorIdx).toString()
             val res = orchestrator.completeSingleTurn(
                 profile = profile,
                 prompt = "Continue the next 1 short line of code immediately after the cursor. Output ONLY code, no markdown.\n\n$snippetBefore",
@@ -889,20 +1079,17 @@ class EditorViewModel @Inject constructor(
     // --- Task Runner, Snippets, Miscellaneous ---
     fun openTaskRunner() = _uiState.update { it.copy(showTaskRunner = true) }
     fun closeTaskRunner() = _uiState.update { it.copy(showTaskRunner = false) }
-    fun runTerminalCommand(cmd: String) {
+    fun runTerminalCommand(cmd: String, controller: SoraEditorController? = null) {
         if (cmd.trim().equals("clear", true)) {
             _uiState.update { it.copy(terminalLogs = listOf("Terminal cleared.")) }
             return
         }
         viewModelScope.launch {
-            val out = terminalRunner.executeWhitelisted(cmd, _uiState.value.activeProject, _uiState.value.activeTab) { formatActiveFile() }
+            val out = terminalRunner.executeWhitelisted(cmd, _uiState.value.activeProject, _uiState.value.activeTab) {
+                formatActiveFile(controller)
+            }
             _uiState.update { it.copy(terminalLogs = (it.terminalLogs + out).takeLast(200)) }
         }
-    }
-
-    fun toggleFold(startLine: Int) = _uiState.update { s ->
-        val next = if (startLine in s.collapsedLines) s.collapsedLines - startLine else s.collapsedLines + startLine
-        s.copy(collapsedLines = next)
     }
 
     fun adjustFontSize(delta: Float) = viewModelScope.launch {
@@ -914,11 +1101,11 @@ class EditorViewModel @Inject constructor(
         _uiState.update { it.copy(statusMessage = "Saved snippet '$name'") }
     }
 
-    fun applyQuickFix(issue: ValidationIssue) {
+    fun applyQuickFix(issue: ValidationIssue, controller: SoraEditorController? = null) {
         val fix = issue.quickFixContent ?: return
-        val tab = _uiState.value.activeTab ?: return
+        val content = readActiveFullTextIfSafe() ?: return
         if (issue.ruleCode == "MANIFEST_UUID_MISSING") {
-            updateActiveContent(tab.content.replace("\"header\": {", "\"header\": {\n    \"uuid\": \"$fix\","))
+            replaceActiveBufferText(content.replace("\"header\": {", "\"header\": {\n    \"uuid\": \"$fix\","), controller)
         }
     }
 
@@ -937,13 +1124,15 @@ class EditorViewModel @Inject constructor(
         val proj = _uiState.value.activeProject ?: return
         val tab = _uiState.value.activeTab ?: return
         if (tab.effectiveLargeFileMode) {
-            _uiState.update { it.copy(issues = emptyList(), foldRegions = emptyList(), outlineItems = emptyList()) }
+            _uiState.update { it.copy(issues = emptyList(), diagnosticsCount = 0, outlineItems = emptyList()) }
             return
         }
-        val issues = validator.validateSingleFile(proj, tab.relativePath, tab.content)
-        val folds = codeIntelligence.findFoldRegions(tab.content)
-        val outline = EditorOperations.extractOutline(tab.content, tab.fileType)
-        _uiState.update { it.copy(issues = issues, foldRegions = folds, outlineItems = outline) }
+        val content = readActiveFullTextIfSafe() ?: return
+        viewModelScope.launch(Dispatchers.Default) {
+            val issues = validator.validateSingleFile(proj, tab.relativePath, content)
+            val outline = EditorOperations.extractOutline(content, tab.fileType)
+            _uiState.update { it.copy(issues = issues, diagnosticsCount = issues.size, outlineItems = outline) }
+        }
     }
 
     private fun persistSession() {
@@ -953,37 +1142,24 @@ class EditorViewModel @Inject constructor(
             settingsDataStore.saveEditorSession(
                 SavedEditorSession(
                     projectId = proj.id,
-                    tabs = state.tabs.map { SavedEditorTabState(it.relativePath, it.cursorOffset, it.targetLine) },
+                    tabs = state.tabs.map { SavedEditorTabState(it.relativePath, 0, it.cursorLine) },
                     activeIndex = state.activeTabIndex
                 )
             )
         }
     }
 
-    private fun detectFileEol(file: File): String? = runCatching {
-        file.inputStream().use { ins ->
-            val buf = ByteArray(4096)
-            val n = ins.read(buf)
-            if (n <= 0) return null
-            val s = String(buf, 0, n, StandardCharsets.UTF_8)
-            if (s.contains("\r\n")) "CRLF" else if (s.contains('\n')) "LF" else null
-        }
-    }.getOrNull()
-
-    private fun extractCurrentWord(text: String, cursor: Int): String {
-        val safe = cursor.coerceIn(0, text.length)
-        var s = safe
-        while (s > 0 && (text[s - 1].isLetterOrDigit() || text[s - 1] in "_:.-@")) s--
-        return text.substring(s, safe)
+    private fun recoveryFileFor(relativePath: String): File {
+        val safeName = relativePath.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        return File(recoveryDir, "${safeName}.rec")
     }
 
-    private fun closeAllDocuments() {
-        documents.values.forEach { it.close() }
-        documents.clear()
+    private fun closeAllSessions() {
+        tabPool.clearAll()
     }
 
     override fun onCleared() {
-        closeAllDocuments()
+        closeAllSessions()
         super.onCleared()
     }
 }

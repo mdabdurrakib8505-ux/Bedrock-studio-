@@ -68,6 +68,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -87,12 +88,12 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.core.model.FileType
 import com.example.core.model.ValidationSeverity
 import com.example.feature.editor.BedrockDocsCatalog
 import com.example.feature.editor.EditorOperations
@@ -111,6 +112,8 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
     val customSnippets by viewModel.customSnippetsFlow.collectAsStateWithLifecycle()
     val clipboard = LocalClipboardManager.current
     val haptics = LocalHapticFeedback.current
+    val editorController = remember { SoraEditorController() }
+    val splitController = remember { SoraEditorController() }
 
     var showFindReplace by remember { mutableStateOf(false) }
     var showLargeSearch by remember { mutableStateOf(false) }
@@ -126,7 +129,6 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
     var showBlockRename by remember { mutableStateOf(false) }
     var showLineOpsMenu by remember { mutableStateOf(false) }
     var showSplitPane by remember { mutableStateOf(false) }
-    var cursorSelection by remember { mutableStateOf(TextRange.Zero) }
 
     Box(
         modifier = Modifier
@@ -134,11 +136,15 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
             .onPreviewKeyEvent { ev ->
                 if (ev.type == KeyEventType.KeyDown && ev.isCtrlPressed) {
                     when (ev.key) {
-                        Key.S -> { viewModel.saveActiveFile(); true }
+                        Key.S -> { viewModel.saveActiveFile(editorController); true }
                         Key.F -> { showFindReplace = true; true }
                         Key.K -> { viewModel.openAiSheet(); true }
-                        Key.D -> { viewModel.runLineOp("dup", state.activeCursorLine - 1); true }
-                        Key.Z -> { if (ev.isShiftPressed) viewModel.redoActive() else viewModel.undoActive(); true }
+                        Key.D -> { viewModel.runLineOp("dup", state.activeCursorLine - 1, controller = editorController); true }
+                        Key.Slash -> { viewModel.runLineOp("comment", state.activeCursorLine - 1, controller = editorController); true }
+                        Key.Z -> {
+                            if (ev.isShiftPressed) editorController.redo() else editorController.undo()
+                            true
+                        }
                         else -> false
                     }
                 } else false
@@ -151,13 +157,16 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = { haptics.performHapticFeedback(HapticFeedbackType.LongPress); viewModel.saveActiveFile() }, modifier = Modifier.testTag("editor_save_btn")) {
+                    IconButton(
+                        onClick = { haptics.performHapticFeedback(HapticFeedbackType.LongPress); viewModel.saveActiveFile(editorController) },
+                        modifier = Modifier.testTag("editor_save_btn")
+                    ) {
                         Icon(Icons.Default.Save, contentDescription = "Save file")
                     }
-                    IconButton(enabled = state.canUndo, onClick = { viewModel.undoActive() }) {
+                    IconButton(enabled = state.canUndo, onClick = { editorController.undo() }) {
                         Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo")
                     }
-                    IconButton(enabled = state.canRedo, onClick = { viewModel.redoActive() }) {
+                    IconButton(enabled = state.canRedo, onClick = { editorController.redo() }) {
                         Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "Redo")
                     }
                     IconButton(enabled = state.canNavigateBack, onClick = { viewModel.navigateBack() }) {
@@ -166,7 +175,7 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
                     IconButton(enabled = state.canNavigateForward, onClick = { viewModel.navigateForward() }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Navigate forward")
                     }
-                    IconButton(onClick = { viewModel.formatActiveFile() }, modifier = Modifier.testTag("editor_format_btn")) {
+                    IconButton(onClick = { viewModel.formatActiveFile(editorController) }, modifier = Modifier.testTag("editor_format_btn")) {
                         Icon(Icons.Default.FormatAlignLeft, contentDescription = "Format")
                     }
                     IconButton(onClick = { showFindReplace = true }) {
@@ -199,9 +208,9 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
                     IconButton(onClick = { showColorPicker = true }) {
                         Icon(Icons.Default.ColorLens, contentDescription = "Color picker")
                     }
-                    IconButton(onClick = {
-                        insertAtCursor(state.activeTab, cursorSelection, UUID.randomUUID().toString()) { viewModel.updateActiveContent(it) }
-                    }) { Icon(Icons.Default.Key, contentDescription = "Insert UUID") }
+                    IconButton(onClick = { editorController.insertAtCursor(UUID.randomUUID().toString()) }) {
+                        Icon(Icons.Default.Key, contentDescription = "Insert UUID")
+                    }
                     IconButton(onClick = { showDocsDrawer = true }) {
                         Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = "Offline Bedrock docs")
                     }
@@ -214,19 +223,19 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
                         }
                         DropdownMenu(expanded = showLineOpsMenu, onDismissRequest = { showLineOpsMenu = false }) {
                             val line0 = (state.activeCursorLine - 1).coerceAtLeast(0)
-                            DropdownMenuItem(text = { Text("Move Line Up") }, onClick = { viewModel.runLineOp("up", line0); showLineOpsMenu = false })
-                            DropdownMenuItem(text = { Text("Move Line Down") }, onClick = { viewModel.runLineOp("down", line0); showLineOpsMenu = false })
-                            DropdownMenuItem(text = { Text("Duplicate Line") }, onClick = { viewModel.runLineOp("dup", line0); showLineOpsMenu = false })
-                            DropdownMenuItem(text = { Text("Delete Line") }, onClick = { viewModel.runLineOp("del", line0); showLineOpsMenu = false })
-                            DropdownMenuItem(text = { Text("Join Lines") }, onClick = { viewModel.runLineOp("join", line0); showLineOpsMenu = false })
-                            DropdownMenuItem(text = { Text("Toggle Comment") }, onClick = { viewModel.runLineOp("comment", line0); showLineOpsMenu = false })
-                            DropdownMenuItem(text = { Text("Sort Lines A-Z") }, onClick = { viewModel.runLineOp("sort_asc", 0, (state.activeTab?.lineCount ?: 1) - 1); showLineOpsMenu = false })
-                            DropdownMenuItem(text = { Text("Trim Trailing Whitespace") }, onClick = { viewModel.runLineOp("trim", 0); showLineOpsMenu = false })
+                            DropdownMenuItem(text = { Text("Move Line Up") }, onClick = { viewModel.runLineOp("up", line0, controller = editorController); showLineOpsMenu = false })
+                            DropdownMenuItem(text = { Text("Move Line Down") }, onClick = { viewModel.runLineOp("down", line0, controller = editorController); showLineOpsMenu = false })
+                            DropdownMenuItem(text = { Text("Duplicate Line") }, onClick = { viewModel.runLineOp("dup", line0, controller = editorController); showLineOpsMenu = false })
+                            DropdownMenuItem(text = { Text("Delete Line") }, onClick = { viewModel.runLineOp("del", line0, controller = editorController); showLineOpsMenu = false })
+                            DropdownMenuItem(text = { Text("Join Lines") }, onClick = { viewModel.runLineOp("join", line0, controller = editorController); showLineOpsMenu = false })
+                            DropdownMenuItem(text = { Text("Toggle Comment") }, onClick = { viewModel.runLineOp("comment", line0, controller = editorController); showLineOpsMenu = false })
+                            DropdownMenuItem(text = { Text("Sort Lines A-Z") }, onClick = { viewModel.runLineOp("sort_asc", 0, (state.activeTab?.lineCount ?: 1) - 1, controller = editorController); showLineOpsMenu = false })
+                            DropdownMenuItem(text = { Text("Trim Trailing Whitespace") }, onClick = { viewModel.runLineOp("trim", 0, controller = editorController); showLineOpsMenu = false })
                             DropdownMenuItem(text = { Text("Smart Paste (Preserve Indent)") }, leadingIcon = { Icon(Icons.Default.ContentPaste, null) }, onClick = {
                                 val raw = clipboard.getText()?.text.orEmpty()
-                                val indent = state.activeTab?.content?.lines()?.getOrNull(line0)?.takeWhile { it == ' ' || it == '\t' }.orEmpty()
-                                val smart = EditorOperations.smartPaste(indent, raw, state.activeTab?.fileType ?: com.example.core.model.FileType.TEXT)
-                                insertAtCursor(state.activeTab, cursorSelection, smart) { viewModel.updateActiveContent(it) }
+                                val indent = viewModel.getCurrentIndent()
+                                val smart = EditorOperations.smartPaste(indent, raw, state.activeTab?.fileType ?: FileType.TEXT)
+                                editorController.insertAtCursor(smart)
                                 showLineOpsMenu = false
                             })
                             DropdownMenuItem(text = { Text("Block Multi-Cursor / Local Rename") }, onClick = { showBlockRename = true; showLineOpsMenu = false })
@@ -240,7 +249,7 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
                 Surface(color = MaterialTheme.colorScheme.secondaryContainer, modifier = Modifier.fillMaxWidth()) {
                     Row(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Indexing ${path.substringAfterLast('/')} (${(state.loadingProgress * 100).toInt()}%)", style = MaterialTheme.typography.labelSmall)
+                            Text("Streaming ${path.substringAfterLast('/')} (${(state.loadingProgress * 100).toInt()}%)", style = MaterialTheme.typography.labelSmall)
                             LinearProgressIndicator(progress = { state.loadingProgress }, modifier = Modifier.fillMaxWidth())
                         }
                         TextButton(onClick = { viewModel.cancelFileLoad() }) { Text("Cancel") }
@@ -294,14 +303,14 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
                 ) {
                     Row(modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            "L${first.line}: ${first.message}",
+                            "L${first.line}: ${first.message} (${state.diagnosticsCount} total)",
                             style = MaterialTheme.typography.bodySmall,
                             color = if (first.severity == ValidationSeverity.ERROR) StudioError else StudioWarning,
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.weight(1f).clickable { editorController.jumpToLine(first.line) },
                             maxLines = 2
                         )
                         if (first.quickFixLabel != null) {
-                            TextButton(onClick = { viewModel.applyQuickFix(first) }) { Text(first.quickFixLabel) }
+                            TextButton(onClick = { viewModel.applyQuickFix(first, editorController) }) { Text(first.quickFixLabel) }
                         }
                         TextButton(onClick = {
                             viewModel.openAiSheet()
@@ -329,35 +338,29 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
                 BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     val canSplit = showSplitPane && maxWidth >= 600.dp && state.tabs.size > 1
                     Row(modifier = Modifier.fillMaxSize()) {
-                        VirtualizedCodePane(
+                        LargeCodeEditor(
                             tab = activeTab,
-                            document = viewModel.getDocument(activeTab.relativePath),
+                            session = viewModel.getSession(activeTab.relativePath),
+                            project = state.activeProject,
                             settings = settings,
-                            collapsedLines = state.collapsedLines,
-                            foldableStarts = state.foldRegions.map { it.startLine }.toSet(),
-                            errorLines = state.issues.map { it.line }.toSet(),
+                            issues = state.issues,
                             bookmarkedLines = bookmarkedLines,
                             stickyScopeHeader = state.stickyScopeHeader,
                             breadcrumb = state.breadcrumb,
-                            activeCursorLine = state.activeCursorLine,
                             quickDocInfo = state.quickDocInfo,
                             ghostSuggestion = state.ghostSuggestion,
-                            onToggleFold = { viewModel.toggleFold(it) },
+                            controller = editorController,
+                            onCursorMetricsChanged = { viewModel.onCursorMetricsChanged(it) },
+                            onContentMutated = { lines, u, r -> viewModel.onEditorContentMutated(lines, u, r) },
+                            onFirstVisibleLineChanged = { viewModel.updateFirstVisibleLine(it) },
                             onToggleBookmark = { viewModel.toggleBookmarkAt(it) },
                             onOpenOutline = { showOutline = true },
                             onOpenLargeSearch = { showLargeSearch = true },
                             onToggleLargeFileMode = { viewModel.toggleLargeFileModeOverride() },
-                            onFirstVisibleLineChanged = { viewModel.updateFirstVisibleLine(it) },
-                            onCursorChanged = { line, word -> viewModel.onCursorPositionChanged(line, word) },
-                            onPinchZoom = { scale ->
-                                if (scale > 1.03f) viewModel.adjustFontSize(0.5f) else if (scale < 0.97f) viewModel.adjustFontSize(-0.5f)
-                            },
-                            onSelectionChange = { cursorSelection = it },
-                            onContentChange = { text, cursor -> viewModel.updateActiveContent(text, cursor) },
-                            onUpdateLargeLine = { idx, line -> viewModel.updateLargeLine(idx, line) },
+                            onLoadWindowChunk = { viewModel.loadWindowChunk(it) },
                             onAcceptGhost = {
                                 val g = viewModel.acceptGhostSuggestion()
-                                if (g != null) insertAtCursor(activeTab, cursorSelection, g) { viewModel.updateActiveContent(it) }
+                                if (g != null) editorController.insertAtCursor(g)
                             },
                             onDismissGhost = { viewModel.dismissGhostSuggestion() },
                             modifier = Modifier.weight(1f).fillMaxHeight()
@@ -366,24 +369,29 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
                             val sec = state.secondaryTab ?: state.tabs.firstOrNull { it.relativePath != activeTab.relativePath }
                             if (sec != null) {
                                 Spacer(Modifier.width(2.dp).fillMaxHeight().background(MaterialTheme.colorScheme.outline))
-                                VirtualizedCodePane(
+                                LargeCodeEditor(
                                     tab = sec,
-                                    document = viewModel.getDocument(sec.relativePath),
+                                    session = viewModel.getSession(sec.relativePath),
+                                    project = state.activeProject,
                                     settings = settings,
-                                    collapsedLines = emptySet(),
-                                    foldableStarts = emptySet(),
-                                    errorLines = emptySet(),
+                                    issues = emptyList(),
                                     bookmarkedLines = emptySet(),
                                     stickyScopeHeader = null,
                                     breadcrumb = sec.fileName,
-                                    activeCursorLine = 1,
                                     quickDocInfo = null,
                                     ghostSuggestion = null,
+                                    controller = splitController,
                                     readOnly = true,
-                                    onToggleFold = {}, onToggleBookmark = {}, onOpenOutline = {}, onOpenLargeSearch = {},
-                                    onToggleLargeFileMode = {}, onFirstVisibleLineChanged = {}, onCursorChanged = { _, _ -> },
-                                    onPinchZoom = {}, onSelectionChange = {}, onContentChange = { _, _ -> },
-                                    onUpdateLargeLine = { _, _ -> }, onAcceptGhost = {}, onDismissGhost = {},
+                                    onCursorMetricsChanged = {},
+                                    onContentMutated = { _, _, _ -> },
+                                    onFirstVisibleLineChanged = {},
+                                    onToggleBookmark = {},
+                                    onOpenOutline = {},
+                                    onOpenLargeSearch = {},
+                                    onToggleLargeFileMode = {},
+                                    onLoadWindowChunk = {},
+                                    onAcceptGhost = {},
+                                    onDismissGhost = {},
                                     modifier = Modifier.weight(1f).fillMaxHeight()
                                 )
                             }
@@ -396,14 +404,14 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
                     LazyRow(modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         items(state.suggestions) { suggestion ->
                             AssistChip(
-                                onClick = { insertAtCursor(activeTab, cursorSelection, suggestion) { viewModel.updateActiveContent(it) } },
+                                onClick = { editorController.insertAtCursor(suggestion) },
                                 label = { Text(suggestion, style = MaterialTheme.typography.labelSmall) }
                             )
                         }
                     }
                 }
 
-                // Symbol Accessory + EOL / Encoding Status Bar
+                // Symbol Accessory + Status Bar (cursor, selection, diagnostics, EOL / Encoding)
                 Surface(tonalElevation = 3.dp, modifier = Modifier.fillMaxWidth()) {
                     Column {
                         Row(
@@ -416,7 +424,7 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
                                     color = MaterialTheme.colorScheme.surfaceVariant,
                                     modifier = Modifier.clickable {
                                         val pair = when (sym) { "{" -> "{}"; "[" -> "[]"; "(" -> "()"; "\"" -> "\"\""; else -> sym }
-                                        insertAtCursor(activeTab, cursorSelection, pair) { viewModel.updateActiveContent(it) }
+                                        editorController.insertAtCursor(pair)
                                     }
                                 ) {
                                     Text(if (sym == "  ") "TAB" else sym, modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp), fontFamily = JetBrainsMonoFontFamily, fontWeight = FontWeight.SemiBold)
@@ -427,7 +435,13 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 2.dp),
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text(activeTab.fileType.name, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(
+                                "${activeTab.fileType.name} • Ln ${state.activeCursorLine}:${state.activeCursorColumn}" +
+                                    (if (state.activeSelectionLength > 0) " (${state.activeSelectionLength} sel)" else "") +
+                                    " • ${state.diagnosticsCount} issues",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                                 Text(
                                     "EOL: ${activeTab.eol}",
@@ -448,7 +462,6 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
             }
         }
 
-        // Floating AI Code Assistant Button
         if (state.activeTab != null) {
             FloatingActionButton(
                 onClick = { viewModel.openAiSheet() },
@@ -461,11 +474,7 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
 
     // --- Dialogs & Sheets ---
     if (state.showAiSheet) {
-        val sel = state.activeTab?.let {
-            val s = cursorSelection.start.coerceIn(0, it.content.length)
-            val e = cursorSelection.end.coerceIn(s, it.content.length)
-            if (e > s) it.content.substring(s, e) else ""
-        }.orEmpty()
+        val sel = editorController.readSelectedText().ifBlank { viewModel.readActiveSelectedText() }
         EditorAiSheet(
             filePath = state.activeTab?.relativePath,
             selectionText = sel,
@@ -481,7 +490,7 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
             onAddModel = { viewModel.openModelEditor(null) },
             onRunPrompt = { p, sc, st -> viewModel.runEditorAiAction(p, sc, st) },
             onToggleHunk = { viewModel.togglePendingDiffHunk(it) },
-            onApplyDiff = { viewModel.applyPendingDiff(it) },
+            onApplyDiff = { viewModel.applyPendingDiff(it, editorController) },
             onDismissDiff = { viewModel.dismissPendingDiff() },
             onDismiss = { viewModel.closeAiSheet() }
         )
@@ -529,13 +538,16 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
     }
 
     if (showJsonTools && state.activeTab != null) {
+        val rawSnapshot = remember(state.activeTab?.relativePath, state.activeTab?.documentVersion) {
+            editorController.readFullText() ?: viewModel.readActiveFullTextIfSafe() ?: "{}"
+        }
         JsonToolsDialog(
-            rawJson = state.activeTab!!.content,
+            rawJson = rawSnapshot,
             jsonPathResult = state.jsonPathResult,
             onEvaluateJsonPath = { viewModel.evaluateJsonPath(it) },
-            onSortKeys = { viewModel.sortJsonKeys() },
-            onMinify = { viewModel.minifyJson() },
-            onConvertFormatVersion = { viewModel.convertActiveFormatVersion(it) },
+            onSortKeys = { viewModel.sortJsonKeys(editorController) },
+            onMinify = { viewModel.minifyJson(editorController) },
+            onConvertFormatVersion = { viewModel.convertActiveFormatVersion(it, editorController) },
             onDismiss = { showJsonTools = false }
         )
     }
@@ -555,7 +567,7 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
 
     if (showOutline) {
         OutlineDialog(state.outlineItems, onJumpToLine = { line ->
-            state.activeTab?.let { viewModel.openFile(it.relativePath, line) }
+            editorController.jumpToLine(line)
         }, onDismiss = { showOutline = false })
     }
 
@@ -587,14 +599,14 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
     if (showBlockRename) {
         BlockEditAndRenameDialog(
             initialLine = state.activeCursorLine,
-            onApplyBlock = { s, e, p, sx, f, r -> viewModel.applyBlockEdit(s, e, p, sx, f, r) },
-            onRenameIdentifier = { o, n -> viewModel.renameLocalIdentifier(o, n) },
+            onApplyBlock = { s, e, p, sx, f, r -> viewModel.applyBlockEdit(s, e, p, sx, f, r, editorController) },
+            onRenameIdentifier = { o, n -> viewModel.renameLocalIdentifier(o, n, editorController) },
             onDismiss = { showBlockRename = false }
         )
     }
 
     if (state.showTaskRunner) {
-        TaskRunnerDialog(state.terminalLogs, onRunCommand = { viewModel.runTerminalCommand(it) }, onDismiss = { viewModel.closeTaskRunner() })
+        TaskRunnerDialog(state.terminalLogs, onRunCommand = { viewModel.runTerminalCommand(it, editorController) }, onDismiss = { viewModel.closeTaskRunner() })
     }
 
     if (showLargeSearch) {
@@ -615,7 +627,7 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
                     LazyColumn(modifier = Modifier.height(180.dp)) {
                         items(state.largeSearchMatches) { m ->
                             Text("L${m.line}: ${m.preview}", style = MaterialTheme.typography.labelSmall, modifier = Modifier.fillMaxWidth().clickable {
-                                state.activeTab?.let { viewModel.openFile(it.relativePath, m.line) }
+                                editorController.jumpToLine(m.line)
                                 showLargeSearch = false
                             }.padding(vertical = 4.dp))
                         }
@@ -630,18 +642,44 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
         var find by remember { mutableStateOf("") }
         var replace by remember { mutableStateOf("") }
         var regex by remember { mutableStateOf(false) }
+        var matchCount by remember { mutableIntStateOf(0) }
         AlertDialog(
-            onDismissRequest = { showFindReplace = false },
-            title = { Text("Find & Replace") },
+            onDismissRequest = { editorController.stopSearch(); showFindReplace = false },
+            title = { Text("Find & Replace (Sora Search)") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = find, onValueChange = { find = it }, label = { Text("Find") }, singleLine = true)
+                    OutlinedTextField(
+                        value = find,
+                        onValueChange = {
+                            find = it
+                            matchCount = editorController.startSearch(it, regex)
+                        },
+                        label = { Text("Find ($matchCount matches)") },
+                        singleLine = true
+                    )
                     OutlinedTextField(value = replace, onValueChange = { replace = it }, label = { Text("Replace") }, singleLine = true)
-                    Row(verticalAlignment = Alignment.CenterVertically) { Checkbox(checked = regex, onCheckedChange = { regex = it }); Text("Use Regex") }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = regex, onCheckedChange = {
+                                regex = it
+                                matchCount = editorController.startSearch(find, it)
+                            })
+                            Text("Regex")
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            TextButton(onClick = { editorController.findPrevious() }) { Text("Prev") }
+                            TextButton(onClick = { editorController.findNext() }) { Text("Next") }
+                            TextButton(onClick = { editorController.replaceCurrentMatch(replace) }) { Text("Replace") }
+                        }
+                    }
                 }
             },
-            confirmButton = { Button(onClick = { viewModel.findAndReplaceInCurrent(find, replace, regex, true); showFindReplace = false }) { Text("Replace All") } },
-            dismissButton = { TextButton(onClick = { showFindReplace = false }) { Text("Close") } }
+            confirmButton = {
+                Button(onClick = {
+                    editorController.replaceAllMatches(replace) { showFindReplace = false }
+                }) { Text("Replace All") }
+            },
+            dismissButton = { TextButton(onClick = { editorController.stopSearch(); showFindReplace = false }) { Text("Close") } }
         )
     }
 
@@ -669,7 +707,7 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
                     }
                 }
             },
-            confirmButton = { OutlinedButton(onClick = { viewModel.replaceAcrossProject(query, replace, useRegex); showProjectSearch = false }) { Text("Replace All in Project") } },
+            confirmButton = { OutlinedButton(onClick = { viewModel.replaceAcrossProject(query, replace, useRegex, editorController); showProjectSearch = false }) { Text("Replace All in Project") } },
             dismissButton = { TextButton(onClick = { showProjectSearch = false }) { Text("Close") } }
         )
     }
@@ -684,7 +722,7 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
                     items(BedrockDocsCatalog.builtInSnippets) { s ->
                         Card(modifier = Modifier.fillMaxWidth().clickable {
                             val (expanded, _) = EditorOperations.expandSnippetTabStops(s.body)
-                            insertAtCursor(state.activeTab, cursorSelection, expanded) { viewModel.updateActiveContent(it) }
+                            editorController.insertAtCursor(expanded)
                             showSnippetsDialog = false
                         }) {
                             Column(modifier = Modifier.padding(10.dp)) {
@@ -696,14 +734,14 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
                     items(customSnippets.entries.toList()) { (k, v) ->
                         Card(modifier = Modifier.fillMaxWidth().clickable {
                             val (expanded, _) = EditorOperations.expandSnippetTabStops(v)
-                            insertAtCursor(state.activeTab, cursorSelection, expanded) { viewModel.updateActiveContent(it) }
+                            editorController.insertAtCursor(expanded)
                             showSnippetsDialog = false
                         }) { Text("Custom: $k", modifier = Modifier.padding(10.dp), fontWeight = FontWeight.SemiBold) }
                     }
                     item {
                         OutlinedTextField(value = newName, onValueChange = { newName = it }, label = { Text("Save active file as snippet") }, singleLine = true)
                         TextButton(onClick = {
-                            val body = state.activeTab?.content ?: ""
+                            val body = editorController.readFullText() ?: viewModel.readActiveFullTextIfSafe() ?: ""
                             if (newName.isNotBlank() && body.isNotBlank()) viewModel.saveCustomSnippet(newName, body)
                         }) { Text("Save Current File as Snippet") }
                     }
@@ -725,7 +763,7 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
                         val filtered = BedrockDocsCatalog.docs.filter { docQuery.isBlank() || it.title.contains(docQuery, true) || it.category.contains(docQuery, true) }
                         items(filtered) { doc ->
                             Card(modifier = Modifier.fillMaxWidth().clickable {
-                                insertAtCursor(state.activeTab, cursorSelection, doc.snippet) { viewModel.updateActiveContent(it) }
+                                editorController.insertAtCursor(doc.snippet)
                                 showDocsDrawer = false
                             }) {
                                 Column(modifier = Modifier.padding(10.dp)) {
@@ -760,23 +798,11 @@ fun EditorScreen(viewModel: EditorViewModel = hiltViewModel()) {
             confirmButton = {
                 Button(onClick = {
                     clipboard.setText(AnnotatedString(hex))
-                    insertAtCursor(state.activeTab, cursorSelection, "\"$hex\"") { viewModel.updateActiveContent(it) }
+                    editorController.insertAtCursor("\"$hex\"")
                     showColorPicker = false
                 }) { Text("Insert Hex") }
             },
             dismissButton = { TextButton(onClick = { showColorPicker = false }) { Text("Cancel") } }
         )
     }
-}
-
-private fun insertAtCursor(
-    tab: EditorTab?,
-    selection: TextRange,
-    insertText: String,
-    apply: (String) -> Unit
-) {
-    if (tab == null) return
-    val start = selection.start.coerceIn(0, tab.content.length)
-    val end = selection.end.coerceIn(start, tab.content.length)
-    apply(tab.content.substring(0, start) + insertText + tab.content.substring(end))
 }

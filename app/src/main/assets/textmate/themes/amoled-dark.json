@@ -1,0 +1,24 @@
+{
+  "name": "Bedrock AMOLED Black",
+  "type": "dark",
+  "colors": {
+    "editor.background": "#000000",
+    "editor.foreground": "#E6EEF4",
+    "editor.lineHighlightBackground": "#0E1418",
+    "editor.selectionBackground": "#124231",
+    "editorCursor.foreground": "#2EE59D",
+    "editorLineNumber.foreground": "#4D5E6D",
+    "editorLineNumber.activeForeground": "#2EE59D",
+    "editorIndentGuide.background": "#1A2229"
+  },
+  "tokenColors": [
+    { "scope": ["comment", "comment.line", "comment.block"], "settings": { "foreground": "#64748B", "fontStyle": "italic" } },
+    { "scope": ["support.type.property-name", "support.type"], "settings": { "foreground": "#7DD3FC" } },
+    { "scope": ["string", "string.quoted", "string.template", "string.unquoted"], "settings": { "foreground": "#86EFAC" } },
+    { "scope": ["constant.numeric"], "settings": { "foreground": "#FBBF24" } },
+    { "scope": ["constant.language", "constant.character.escape"], "settings": { "foreground": "#FB7185" } },
+    { "scope": ["keyword", "keyword.control", "keyword.operator"], "settings": { "foreground": "#C084FC" } },
+    { "scope": ["variable.language.molang", "support.function.molang", "variable.parameter"], "settings": { "foreground": "#38BDF8" } },
+    { "scope": ["entity.name.function", "support.class"], "settings": { "foreground": "#2EE59D" } }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "name": "Bedrock Daylight",
+  "type": "light",
+  "colors": {
+    "editor.background": "#F6F9FB",
+    "editor.foreground": "#0F172A",
+    "editor.lineHighlightBackground": "#E6EDF2",
+    "editor.selectionBackground": "#BCEFD7",
+    "editorCursor.foreground": "#006C47",
+    "editorLineNumber.foreground": "#64748B",
+    "editorLineNumber.activeForeground": "#006C47",
+    "editorIndentGuide.background": "#CBD5E1"
+  },
+  "tokenColors": [
+    { "scope": ["comment", "comment.line", "comment.block"], "settings": { "foreground": "#64748B", "fontStyle": "italic" } },
+    { "scope": ["support.type.property-name", "support.type"], "settings": { "foreground": "#0369A1" } },
+    { "scope": ["string", "string.quoted", "string.template", "string.unquoted"], "settings": { "foreground": "#15803D" } },
+    { "scope": ["constant.numeric"], "settings": { "foreground": "#B45309" } },
+    { "scope": ["constant.language", "constant.character.escape"], "settings": { "foreground": "#BE123C" } },
+    { "scope": ["keyword", "keyword.control", "keyword.operator"], "settings": { "foreground": "#7E22CE" } },
+    { "scope": ["variable.language.molang", "support.function.molang", "variable.parameter"], "settings": { "foreground": "#0284C7" } },
+    { "scope": ["entity.name.function", "support.class"], "settings": { "foreground": "#006C47" } }
+  ]
+}

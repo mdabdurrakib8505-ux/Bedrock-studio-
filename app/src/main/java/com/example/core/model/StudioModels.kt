@@ -306,9 +306,19 @@ data class WorkflowArtifactInfo(
     val expired: Boolean
 )
 
+enum class ModelFaceDirection(val jsonKey: String) {
+    NORTH("north"),
+    SOUTH("south"),
+    EAST("east"),
+    WEST("west"),
+    UP("up"),
+    DOWN("down")
+}
+
 data class ModelUvFace(
     val uv: List<Float>,
-    val uvSize: List<Float>? = null
+    val uvSize: List<Float>? = null,
+    val rotation: Int = 0
 )
 
 data class ModelCube(
@@ -319,7 +329,8 @@ data class ModelCube(
     val rotation: List<Float>? = null,
     val pivot: List<Float>? = null,
     val inflate: Float = 0f,
-    val mirror: Boolean = false
+    val mirror: Boolean = false,
+    val faceUvs: Map<ModelFaceDirection, ModelUvFace>? = null
 )
 
 data class ModelBone(
@@ -327,6 +338,10 @@ data class ModelBone(
     val parent: String? = null,
     val pivot: List<Float> = listOf(0f, 0f, 0f),
     val rotation: List<Float> = listOf(0f, 0f, 0f),
+    val bindPoseRotation: List<Float> = listOf(0f, 0f, 0f),
+    val mirror: Boolean = false,
+    val inflate: Float = 0f,
+    val neverRender: Boolean = false,
     val cubes: List<ModelCube> = emptyList(),
     val jsonLine: Int = 1
 )
@@ -341,10 +356,24 @@ data class ModelGeometry(
     val bones: List<ModelBone> = emptyList()
 )
 
+data class MolangKeyframe(
+    val timeSec: Float,
+    val xExpr: String? = null,
+    val yExpr: String? = null,
+    val zExpr: String? = null,
+    val constX: Float = 0f,
+    val constY: Float = 0f,
+    val constZ: Float = 0f,
+    val lerpMode: String = "linear"
+)
+
 data class BoneAnimationChannel(
     val rotationKeyframes: Map<Float, List<Float>> = emptyMap(),
     val positionKeyframes: Map<Float, List<Float>> = emptyMap(),
-    val scaleKeyframes: Map<Float, List<Float>> = emptyMap()
+    val scaleKeyframes: Map<Float, List<Float>> = emptyMap(),
+    val molangRotation: List<MolangKeyframe> = emptyList(),
+    val molangPosition: List<MolangKeyframe> = emptyList(),
+    val molangScale: List<MolangKeyframe> = emptyList()
 )
 
 data class ModelAnimation(

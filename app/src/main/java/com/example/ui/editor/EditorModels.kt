@@ -9,7 +9,6 @@ import com.example.core.model.FileNode
 import com.example.core.model.FileType
 import com.example.core.model.SnapshotRecord
 import com.example.core.model.ValidationIssue
-import com.example.feature.editor.FoldRegion
 import com.example.feature.editor.OutlineItem
 import com.example.feature.editor.PendingEditorDiff
 import com.example.feature.editor.QuickDocInfo
@@ -37,19 +36,24 @@ data class PendingEditorAiAction(
     val issue: ValidationIssue? = null
 )
 
+/**
+ * Lightweight Compose tab metadata. Full document buffers stay inside Sora's [Content] /
+ * [com.example.feature.editor.SoraTabSession] and are never hoisted into Compose state.
+ */
 data class EditorTab(
     val relativePath: String,
-    val content: String,
     val isDirty: Boolean = false,
     val targetLine: Int = 1,
-    val cursorOffset: Int = 0,
+    val cursorLine: Int = 1,
+    val cursorColumn: Int = 1,
+    val selectionLength: Int = 0,
     val eol: String = "LF",
     val encoding: String = "UTF-8",
     val isLargeFileMode: Boolean = false,
     val manualLargeFileOverride: Boolean? = null,
     val fileSizeBytes: Long = 0L,
     val lineCount: Int = 1,
-    val documentVersion: Int = 0
+    val documentVersion: Long = 0L
 ) {
     val fileName: String get() = relativePath.substringAfterLast('/')
     val fileType: FileType get() = FileType.fromName(fileName, isDirectory = false)
@@ -65,14 +69,15 @@ data class EditorUiState(
     val loadingFilePath: String? = null,
     val loadingProgress: Float = 0f,
     val issues: List<ValidationIssue> = emptyList(),
+    val diagnosticsCount: Int = 0,
     val projectProblems: List<ValidationIssue> = emptyList(),
-    val foldRegions: List<FoldRegion> = emptyList(),
-    val collapsedLines: Set<Int> = emptySet(),
     val suggestions: List<String> = emptyList(),
     val outlineItems: List<OutlineItem> = emptyList(),
     val breadcrumb: String = "root",
     val stickyScopeHeader: String? = null,
     val activeCursorLine: Int = 1,
+    val activeCursorColumn: Int = 1,
+    val activeSelectionLength: Int = 0,
     val quickDocInfo: QuickDocInfo? = null,
     val bookmarks: List<EditorBookmarkEntity> = emptyList(),
     val todos: List<TodoItem> = emptyList(),

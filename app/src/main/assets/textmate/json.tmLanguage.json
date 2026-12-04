@@ -1,0 +1,49 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "JSON with Bedrock Molang",
+  "scopeName": "source.json",
+  "patterns": [
+    { "include": "#value" }
+  ],
+  "repository": {
+    "value": {
+      "patterns": [
+        { "include": "#comment" },
+        { "include": "#keyvalue" },
+        { "include": "#string" },
+        { "include": "#number" },
+        { "include": "#constant" }
+      ]
+    },
+    "comment": {
+      "patterns": [
+        { "match": "//.*$", "name": "comment.line.double-slash.json" },
+        { "begin": "/\\*", "end": "\\*/", "name": "comment.block.json" }
+      ]
+    },
+    "keyvalue": {
+      "match": "(\"(?:\\\\.|[^\"\\\\])*\")\\s*(:)",
+      "captures": {
+        "1": { "name": "support.type.property-name.json" },
+        "2": { "name": "punctuation.separator.dictionary.key-value.json" }
+      }
+    },
+    "string": {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.json",
+      "patterns": [
+        { "match": "\\\\.", "name": "constant.character.escape.json" },
+        { "match": "\\b(query|q|math|variable|v|temp|t|context|c|geometry|material|texture)\\.[a-zA-Z0-9_]+", "name": "variable.language.molang" }
+      ]
+    },
+    "number": {
+      "match": "-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][+-]?[0-9]+)?",
+      "name": "constant.numeric.json"
+    },
+    "constant": {
+      "match": "\\b(true|false|null)\\b",
+      "name": "constant.language.json"
+    }
+  }
+}

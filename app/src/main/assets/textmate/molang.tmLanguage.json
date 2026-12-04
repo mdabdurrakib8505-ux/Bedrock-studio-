@@ -1,0 +1,13 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Minecraft Molang",
+  "scopeName": "source.molang",
+  "patterns": [
+    { "match": "//.*$", "name": "comment.line.double-slash.molang" },
+    { "match": "'[^']*'", "name": "string.quoted.single.molang" },
+    { "match": "\\b(return|loop|for_each|break|continue)\\b", "name": "keyword.control.molang" },
+    { "match": "\\b(query|q|math|variable|v|temp|t|context|c|geometry|material|texture)\\.[a-zA-Z0-9_]+", "name": "support.function.molang" },
+    { "match": "\\b[0-9]+(\\.[0-9]+)?\\b", "name": "constant.numeric.molang" },
+    { "match": "(\\?|\\:|&&|\\|\\||==|!=|<=|>=|<|>|\\+|-|\\*|/)", "name": "keyword.operator.molang" }
+  ]
+}
