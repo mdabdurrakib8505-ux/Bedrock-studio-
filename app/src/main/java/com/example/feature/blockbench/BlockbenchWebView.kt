@@ -157,6 +157,7 @@ fun BlockbenchWebView(
     onSaveTextureDataUrl: (String) -> Unit,
     onSwitchToNativeEditor: () -> Unit,
     onDirtyChange: (Boolean) -> Unit = {},
+    visible: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -164,6 +165,7 @@ fun BlockbenchWebView(
     val assetCheck = remember(context) { BlockbenchAssetChecker.check(context) }
 
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var lastVisible by remember { mutableStateOf(visible) }
     var isLoading by remember { mutableStateOf(true) }
     var loadProgress by remember { mutableIntStateOf(0) }
     var pageLoaded by remember { mutableStateOf(false) }
@@ -211,6 +213,21 @@ fun BlockbenchWebView(
         appendLog("[CHECK] ${assetCheck.summary}")
     }
 
+    LaunchedEffect(visible) {
+        val wv = webViewRef ?: return@LaunchedEffect
+        if (visible) {
+            wv.visibility = View.VISIBLE
+            wv.onResume()
+            wv.requestLayout()
+            wv.invalidate()
+            wv.evaluateJavascript("window.dispatchEvent(new Event('resize'))", null)
+        } else {
+            wv.onPause()
+            wv.visibility = View.GONE
+        }
+        lastVisible = visible
+    }
+
     // Push model/texture/animation updates cleanly whenever project selection changes after load
     LaunchedEffect(pageLoaded, modelJson) {
         if (pageLoaded && modelJson.isNotBlank()) {
@@ -231,7 +248,7 @@ fun BlockbenchWebView(
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> webViewRef?.onResume()
+                Lifecycle.Event.ON_RESUME -> if (lastVisible) webViewRef?.onResume()
                 Lifecycle.Event.ON_PAUSE -> webViewRef?.onPause()
                 else -> Unit
             }
@@ -248,7 +265,7 @@ fun BlockbenchWebView(
         }
     }
 
-    BackHandler(enabled = canGoBack || showConsole) {
+    BackHandler(enabled = visible && (canGoBack || showConsole)) {
         when {
             showConsole -> showConsole = false
             webViewRef?.canGoBack() == true -> webViewRef?.goBack()
@@ -263,14 +280,23 @@ fun BlockbenchWebView(
                     .testTag("blockbench_webview"),
                 factory = { ctx ->
                     WebView(ctx).apply {
-                        setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                        layoutParams = android.view.ViewGroup.LayoutParams(
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                            android.view.ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                        // Use default LAYER_TYPE_NONE so Chromium hardware compositing is never masked by Compose layers
+                        setLayerType(View.LAYER_TYPE_NONE, null)
+                        setBackgroundColor(android.graphics.Color.parseColor("#0B1014"))
+                        isFocusable = true
+                        isFocusableInTouchMode = true
+                        visibility = if (visible) View.VISIBLE else View.GONE
                         settings.apply {
                             javaScriptEnabled = true
                             domStorageEnabled = true
                             @Suppress("DEPRECATION")
                             databaseEnabled = true
                             useWideViewPort = true
-                            loadWithOverviewMode = true
+                            loadWithOverviewMode = false
                             builtInZoomControls = true
                             displayZoomControls = false
                             allowFileAccess = false
@@ -291,7 +317,7 @@ fun BlockbenchWebView(
                         webChromeClient = object : WebChromeClient() {
                             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                                 loadProgress = newProgress
-                                isLoading = newProgress < 100
+                                if (newProgress >= 100) isLoading = false
                             }
 
                             override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
@@ -332,9 +358,24 @@ fun BlockbenchWebView(
                                 val url = request?.url ?: return null
                                 if (url.host == "appassets.androidplatform.net") {
                                     val path = url.path.orEmpty()
-                                    val resp = assetLoader.shouldInterceptRequest(url)
-                                    if (resp != null && resp.mimeType.isNullOrBlank()) {
-                                        resp.mimeType = BlockbenchAssetChecker.mimeTypeForUrl(path)
+                                    val explicitMime = BlockbenchAssetChecker.mimeTypeForUrl(path)
+                                    val resp = assetLoader.shouldInterceptRequest(url) ?: run {
+                                        val relAsset = path.removePrefix("/assets/").trimStart('/')
+                                        runCatching {
+                                            WebResourceResponse(
+                                                explicitMime,
+                                                "utf-8",
+                                                ctx.assets.open(relAsset)
+                                            )
+                                        }.getOrNull()
+                                    }
+                                    if (resp != null) {
+                                        if (explicitMime != "application/octet-stream") {
+                                            resp.mimeType = explicitMime
+                                        }
+                                        val headers = (resp.responseHeaders ?: emptyMap()).toMutableMap()
+                                        headers["Access-Control-Allow-Origin"] = "*"
+                                        resp.responseHeaders = headers
                                     }
                                     return resp
                                 }
@@ -365,6 +406,15 @@ fun BlockbenchWebView(
                                 pageLoaded = true
                                 canGoBack = view?.canGoBack() == true
                                 appendLog("[LOAD] Finished $url")
+                                view?.post {
+                                    view.requestLayout()
+                                    view.invalidate()
+                                }
+                                view?.evaluateJavascript(
+                                    "(function(){ window.dispatchEvent(new Event('resize')); return document.getElementById('app') ? 'OK' : 'NO_APP'; })()"
+                                ) { domState ->
+                                    appendLog("[DOM] $domState")
+                                }
                             }
 
                             override fun onReceivedError(
@@ -409,11 +459,22 @@ fun BlockbenchWebView(
                 },
                 update = { wv ->
                     webViewRef = wv
+                    val targetVis = if (visible) View.VISIBLE else View.GONE
+                    if (wv.visibility != targetVis) {
+                        wv.visibility = targetVis
+                        if (visible) {
+                            wv.onResume()
+                            wv.requestLayout()
+                            wv.invalidate()
+                        } else {
+                            wv.onPause()
+                        }
+                    }
                 }
             )
         }
 
-        if (isLoading && loadError == null) {
+        if (visible && isLoading && loadError == null) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -427,118 +488,120 @@ fun BlockbenchWebView(
         }
 
         // Visible Error Recovery Screen
-        loadError?.let { err ->
-            Card(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .padding(16.dp)
-                    .fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+        if (visible) {
+            loadError?.let { err ->
+                Card(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(16.dp)
+                        .fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = StudioError)
-                        Text("Blockbench Failed to Load", fontWeight = FontWeight.Bold, color = StudioError)
-                    }
-                    Text(err, style = MaterialTheme.typography.bodySmall)
-                    if (!assetCheck.isReady) {
-                        Text(
-                            "Drop upstream Blockbench Web bundle (index.html, js/css assets) into app/src/main/assets/blockbench/ or use the built-in Native Model Editor.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = {
-                            loadError = null
-                            isLoading = true
-                            webViewRef?.reload()
-                        }) {
-                            Icon(Icons.Default.Refresh, null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.size(4.dp))
-                            Text("Retry")
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Icon(Icons.Default.ErrorOutline, contentDescription = null, tint = StudioError)
+                            Text("Blockbench Failed to Load", fontWeight = FontWeight.Bold, color = StudioError)
                         }
-                        OutlinedButton(onClick = {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                            val logBody = buildString {
-                                appendLine("Asset check: ${assetCheck.summary}")
-                                appendLine("Error: $err")
-                                appendLine("--- Console ---")
-                                debugLogs.forEach { appendLine(it) }
+                        Text(err, style = MaterialTheme.typography.bodySmall)
+                        if (!assetCheck.isReady) {
+                            Text(
+                                "Drop upstream Blockbench Web bundle (index.html, js/css assets) into app/src/main/assets/blockbench/ or use the built-in Native Model Editor.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = {
+                                loadError = null
+                                isLoading = true
+                                webViewRef?.reload()
+                            }) {
+                                Icon(Icons.Default.Refresh, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.size(4.dp))
+                                Text("Retry")
                             }
-                            cm?.setPrimaryClip(ClipData.newPlainText("Blockbench Debug Log", logBody))
-                        }) {
-                            Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.size(4.dp))
-                            Text("Copy Log")
-                        }
-                        OutlinedButton(onClick = onSwitchToNativeEditor) {
-                            Text("Native Editor")
+                            OutlinedButton(onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                val logBody = buildString {
+                                    appendLine("Asset check: ${assetCheck.summary}")
+                                    appendLine("Error: $err")
+                                    appendLine("--- Console ---")
+                                    debugLogs.forEach { appendLine(it) }
+                                }
+                                cm?.setPrimaryClip(ClipData.newPlainText("Blockbench Debug Log", logBody))
+                            }) {
+                                Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.size(4.dp))
+                                Text("Copy Log")
+                            }
+                            OutlinedButton(onClick = onSwitchToNativeEditor) {
+                                Text("Native Editor")
+                            }
                         }
                     }
                 }
             }
-        }
 
-        // Touch-optimized floating overlay toolbar
-        Surface(
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(8.dp),
-            tonalElevation = 4.dp,
-            shape = RoundedCornerShape(14.dp)
-        ) {
-            Row(
-                modifier = Modifier.padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                FilledTonalIconButton(onClick = { webViewRef?.evaluateJavascript("window.addCube && addCube()", null) }) {
-                    Icon(Icons.Default.AddBox, contentDescription = "Add cube in Blockbench")
-                }
-                FilledTonalIconButton(onClick = { webViewRef?.evaluateJavascript("window.resetCamera && resetCamera()", null) }) {
-                    Icon(Icons.Default.Refresh, contentDescription = "Reset Blockbench camera")
-                }
-                FilledTonalIconButton(onClick = { webViewRef?.evaluateJavascript("window.saveToProject && saveToProject()", null) }) {
-                    Icon(Icons.Default.Save, contentDescription = "Save model back to project")
-                }
-                FilledTonalIconButton(onClick = { showConsole = !showConsole }) {
-                    Icon(Icons.Default.BugReport, contentDescription = "Toggle WebView console")
-                }
-            }
-        }
-
-        if (showConsole) {
+            // Touch-optimized floating overlay toolbar
             Surface(
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .height(170.dp)
+                    .align(Alignment.TopEnd)
                     .padding(8.dp),
-                tonalElevation = 6.dp,
-                shape = RoundedCornerShape(12.dp)
+                tonalElevation = 4.dp,
+                shape = RoundedCornerShape(14.dp)
             ) {
-                Column(modifier = Modifier.padding(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("WebView Debug Console (${debugLogs.size})", style = MaterialTheme.typography.labelLarge)
-                        Row {
-                            TextButton(onClick = {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                cm?.setPrimaryClip(ClipData.newPlainText("BB Console", debugLogs.joinToString("\n")))
-                            }) { Text("Copy") }
-                            TextButton(onClick = { debugLogs.clear() }) { Text("Clear") }
-                            TextButton(onClick = { showConsole = false }) { Text("Close") }
-                        }
+                Row(
+                    modifier = Modifier.padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    FilledTonalIconButton(onClick = { webViewRef?.evaluateJavascript("window.addCube && addCube()", null) }) {
+                        Icon(Icons.Default.AddBox, contentDescription = "Add cube in Blockbench")
                     }
-                    LazyColumn(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background, RoundedCornerShape(6.dp)).padding(6.dp)) {
-                        items(debugLogs) { line ->
-                            Text(line, fontFamily = JetBrainsMonoFontFamily, style = MaterialTheme.typography.labelSmall)
+                    FilledTonalIconButton(onClick = { webViewRef?.evaluateJavascript("window.resetCamera && resetCamera()", null) }) {
+                        Icon(Icons.Default.Refresh, contentDescription = "Reset Blockbench camera")
+                    }
+                    FilledTonalIconButton(onClick = { webViewRef?.evaluateJavascript("window.saveToProject && saveToProject()", null) }) {
+                        Icon(Icons.Default.Save, contentDescription = "Save model back to project")
+                    }
+                    FilledTonalIconButton(onClick = { showConsole = !showConsole }) {
+                        Icon(Icons.Default.BugReport, contentDescription = "Toggle WebView console")
+                    }
+                }
+            }
+
+            if (showConsole) {
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(170.dp)
+                        .padding(8.dp),
+                    tonalElevation = 6.dp,
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Column(modifier = Modifier.padding(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("WebView Debug Console (${debugLogs.size})", style = MaterialTheme.typography.labelLarge)
+                            Row {
+                                TextButton(onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("BB Console", debugLogs.joinToString("\n")))
+                                }) { Text("Copy") }
+                                TextButton(onClick = { debugLogs.clear() }) { Text("Clear") }
+                                TextButton(onClick = { showConsole = false }) { Text("Close") }
+                            }
+                        }
+                        LazyColumn(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background, RoundedCornerShape(6.dp)).padding(6.dp)) {
+                            items(debugLogs) { line ->
+                                Text(line, fontFamily = JetBrainsMonoFontFamily, style = MaterialTheme.typography.labelSmall)
+                            }
                         }
                     }
                 }

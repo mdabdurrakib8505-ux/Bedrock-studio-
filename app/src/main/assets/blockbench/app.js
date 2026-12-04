@@ -111,13 +111,22 @@
   }
 
   function resize() {
-    const r = canvas.parentElement.getBoundingClientRect();
+    const parent = canvas.parentElement;
+    if (!parent) return;
+    const r = parent.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) {
+      requestAnimationFrame(resize);
+      return;
+    }
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     canvas.width = Math.max(1, Math.floor(r.width * dpr));
     canvas.height = Math.max(1, Math.floor(r.height * dpr));
     draw();
   }
   window.addEventListener("resize", resize);
+  if (typeof ResizeObserver !== "undefined" && canvas.parentElement) {
+    new ResizeObserver(() => resize()).observe(canvas.parentElement);
+  }
 
   function degToRad(d) { return (d || 0) * Math.PI / 180; }
 
@@ -584,7 +593,7 @@
     try {
       if (!jsonStr) return;
       const parsed = JSON.parse(jsonStr);
-      if (parsed["minecraft:geometry"]) {
+      if (Array.isArray(parsed["minecraft:geometry"]) && parsed["minecraft:geometry"].length) {
         model = parsed;
       } else if (parsed.elements) {
         const cubes = parsed.elements.map(e => {
@@ -606,6 +615,24 @@
             bones: [{ name: "root", pivot: [0, 0, 0], rotation: [0, 0, 0], cubes }]
           }]
         };
+      } else {
+        const legacyKey = Object.keys(parsed).find(k => k.startsWith("geometry."));
+        if (legacyKey && parsed[legacyKey]) {
+          const leg = parsed[legacyKey];
+          model = {
+            format_version: "1.12.0",
+            "minecraft:geometry": [{
+              description: {
+                identifier: legacyKey,
+                texture_width: leg.texturewidth || 64,
+                texture_height: leg.textureheight || 64,
+                visible_bounds_width: leg.visible_bounds_width || 2,
+                visible_bounds_height: leg.visible_bounds_height || 2
+              },
+              bones: leg.bones || []
+            }]
+          };
+        }
       }
       selectedBoneIdx = 0;
       selectedCubeIdx = 0;

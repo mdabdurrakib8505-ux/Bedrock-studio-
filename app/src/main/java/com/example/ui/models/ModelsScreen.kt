@@ -58,14 +58,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.zIndex
 import androidx.core.content.FileProvider
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -166,7 +164,7 @@ fun ModelsScreen(
             }
         }
 
-        // Keep BlockbenchWebView alive once initialized so switching between Native Editor and Blockbench keeps state!
+        // Keep BlockbenchWebView alive once initialized without Modifier.alpha/zIndex (which breaks WebView compositing)
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             if (blockbenchInitialized) {
                 BlockbenchWebView(
@@ -179,10 +177,8 @@ fun ModelsScreen(
                     onSaveTextureDataUrl = { viewModel.saveTextureFromBlockbench(it) },
                     onSwitchToNativeEditor = { viewModel.setBlockbenchMode(false) },
                     onDirtyChange = { viewModel.setUnsavedBlockbenchEdits(it) },
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .zIndex(if (state.useBlockbenchMode) 2f else 0f)
-                        .alpha(if (state.useBlockbenchMode) 1f else 0f)
+                    visible = state.useBlockbenchMode,
+                    modifier = Modifier.fillMaxSize()
                 )
             }
 
@@ -190,8 +186,7 @@ fun ModelsScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(MaterialTheme.colorScheme.background)
-                        .zIndex(1f),
+                        .background(MaterialTheme.colorScheme.background),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     if (state.parseError != null) {
