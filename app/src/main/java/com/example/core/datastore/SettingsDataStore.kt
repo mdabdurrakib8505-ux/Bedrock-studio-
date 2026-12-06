@@ -13,6 +13,8 @@ import com.example.core.model.AccentTheme
 import com.example.core.model.EditorTheme
 import com.example.core.model.MinecraftTargetVersion
 import com.example.core.model.StudioSettings
+import com.example.core.model.ValidationSeverity
+import com.example.core.model.ValidationTargetMode
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -36,6 +38,14 @@ data class SavedEditorSession(
     val projectId: String,
     val tabs: List<SavedEditorTabState> = emptyList(),
     val activeIndex: Int = -1
+)
+
+@Serializable
+data class ProjectValidationOverride(
+    val detectedVersionLabel: String = "",
+    val validationModeOverride: ValidationTargetMode? = null,
+    val pinnedVersionOverride: String? = null,
+    val ignoredRuleCodes: Set<String> = emptySet()
 )
 
 @Singleton
@@ -75,6 +85,11 @@ class SettingsDataStore @Inject constructor(
         val CHAT_MODEL_MAP_JSON = stringPreferencesKey("chat_model_map_json")
         val EDITOR_SESSIONS_JSON = stringPreferencesKey("editor_sessions_json")
         val KEYBINDINGS_JSON = stringPreferencesKey("keybindings_json")
+        val VALIDATION_MODE = stringPreferencesKey("validation_target_mode")
+        val PINNED_VALIDATION_VERSION = stringPreferencesKey("pinned_validation_version")
+        val RULE_SEVERITY_OVERRIDES_JSON = stringPreferencesKey("rule_severity_overrides_json")
+        val IGNORED_RULES_EVERYWHERE_JSON = stringPreferencesKey("ignored_rules_everywhere_json")
+        val PROJECT_VALIDATION_OVERRIDES_JSON = stringPreferencesKey("project_validation_overrides_json")
     }
 
     val settingsFlow: Flow<StudioSettings> = context.studioDataStore.data.map { prefs ->
@@ -85,6 +100,16 @@ class SettingsDataStore @Inject constructor(
         val mcVersion = prefs[Keys.TARGET_MC_VERSION]?.let {
             runCatching { MinecraftTargetVersion.valueOf(it) }.getOrNull()
         } ?: MinecraftTargetVersion.MC_1_21_0
+        val valMode = prefs[Keys.VALIDATION_MODE]?.let {
+            runCatching { ValidationTargetMode.valueOf(it) }.getOrNull()
+        } ?: ValidationTargetMode.AUTO
+        val pinnedVer = prefs[Keys.PINNED_VALIDATION_VERSION] ?: "1.26.60"
+        val sevOverrides = prefs[Keys.RULE_SEVERITY_OVERRIDES_JSON]?.let {
+            runCatching { json.decodeFromString<Map<String, ValidationSeverity>>(it) }.getOrNull()
+        } ?: emptyMap()
+        val ignoredRules = prefs[Keys.IGNORED_RULES_EVERYWHERE_JSON]?.let {
+            runCatching { json.decodeFromString<Set<String>>(it) }.getOrNull()
+        } ?: emptySet()
         val toolbar = prefs[Keys.TOOLBAR_ACTIONS]?.let {
             runCatching { json.decodeFromString<List<String>>(it) }.getOrNull()
         } ?: listOf("save", "format", "validate", "find", "ai_fix")
@@ -112,6 +137,10 @@ class SettingsDataStore @Inject constructor(
             autoFallbackModelEnabled = prefs[Keys.AUTO_FALLBACK_MODEL] ?: true,
             showPerformanceHud = prefs[Keys.SHOW_PERF_HUD] ?: false,
             targetMinecraftVersion = mcVersion,
+            validationMode = valMode,
+            pinnedValidationVersion = pinnedVer,
+            ruleSeverityOverrides = sevOverrides,
+            ignoredRulesEverywhere = ignoredRules,
             languageCode = prefs[Keys.LANGUAGE_CODE] ?: "en",
             telemetryEnabled = prefs[Keys.TELEMETRY] ?: false,
             onboardingCompleted = prefs[Keys.ONBOARDING_COMPLETED] ?: false,
@@ -119,6 +148,13 @@ class SettingsDataStore @Inject constructor(
             customPromptTemplates = templates
         )
     }
+
+    val projectValidationOverridesFlow: Flow<Map<String, ProjectValidationOverride>> =
+        context.studioDataStore.data.map { prefs ->
+            prefs[Keys.PROJECT_VALIDATION_OVERRIDES_JSON]?.let {
+                runCatching { json.decodeFromString<Map<String, ProjectValidationOverride>>(it) }.getOrNull()
+            } ?: emptyMap()
+        }
 
     val activeProjectIdFlow: Flow<String?> = context.studioDataStore.data.map { it[Keys.ACTIVE_PROJECT_ID] }
 
@@ -236,6 +272,61 @@ class SettingsDataStore @Inject constructor(
 
     suspend fun setTargetMinecraftVersion(version: MinecraftTargetVersion) {
         context.studioDataStore.edit { it[Keys.TARGET_MC_VERSION] = version.name }
+    }
+
+    suspend fun setValidationMode(mode: ValidationTargetMode) {
+        context.studioDataStore.edit { it[Keys.VALIDATION_MODE] = mode.name }
+    }
+
+    suspend fun setPinnedValidationVersion(version: String) {
+        context.studioDataStore.edit { it[Keys.PINNED_VALIDATION_VERSION] = version.trim() }
+    }
+
+    suspend fun setRuleSeverityOverride(ruleCode: String, severity: ValidationSeverity?) {
+        context.studioDataStore.edit { prefs ->
+            val current = prefs[Keys.RULE_SEVERITY_OVERRIDES_JSON]?.let {
+                runCatching { json.decodeFromString<Map<String, ValidationSeverity>>(it) }.getOrNull()
+            } ?: emptyMap()
+            val updated = if (severity == null) current - ruleCode else current + (ruleCode to severity)
+            prefs[Keys.RULE_SEVERITY_OVERRIDES_JSON] = json.encodeToString(updated)
+        }
+    }
+
+    suspend fun setRuleIgnoredEverywhere(ruleCode: String, ignored: Boolean) {
+        context.studioDataStore.edit { prefs ->
+            val current = prefs[Keys.IGNORED_RULES_EVERYWHERE_JSON]?.let {
+                runCatching { json.decodeFromString<Set<String>>(it) }.getOrNull()
+            } ?: emptySet()
+            val updated = if (ignored) current + ruleCode else current - ruleCode
+            prefs[Keys.IGNORED_RULES_EVERYWHERE_JSON] = json.encodeToString(updated)
+        }
+    }
+
+    suspend fun updateProjectValidationOverride(
+        projectId: String,
+        updater: (ProjectValidationOverride) -> ProjectValidationOverride
+    ) {
+        context.studioDataStore.edit { prefs ->
+            val current = prefs[Keys.PROJECT_VALIDATION_OVERRIDES_JSON]?.let {
+                runCatching { json.decodeFromString<Map<String, ProjectValidationOverride>>(it) }.getOrNull()
+            } ?: emptyMap()
+            val prev = current[projectId] ?: ProjectValidationOverride()
+            prefs[Keys.PROJECT_VALIDATION_OVERRIDES_JSON] = json.encodeToString(current + (projectId to updater(prev)))
+        }
+    }
+
+    suspend fun clearProjectState(projectId: String) {
+        context.studioDataStore.edit { prefs ->
+            val sessions = prefs[Keys.EDITOR_SESSIONS_JSON]?.let {
+                runCatching { json.decodeFromString<Map<String, SavedEditorSession>>(it) }.getOrNull()
+            } ?: emptyMap()
+            prefs[Keys.EDITOR_SESSIONS_JSON] = json.encodeToString(sessions - projectId)
+
+            val overrides = prefs[Keys.PROJECT_VALIDATION_OVERRIDES_JSON]?.let {
+                runCatching { json.decodeFromString<Map<String, ProjectValidationOverride>>(it) }.getOrNull()
+            } ?: emptyMap()
+            prefs[Keys.PROJECT_VALIDATION_OVERRIDES_JSON] = json.encodeToString(overrides - projectId)
+        }
     }
 
     suspend fun setLanguageCode(code: String) {

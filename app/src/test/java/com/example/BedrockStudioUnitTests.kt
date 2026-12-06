@@ -68,7 +68,7 @@ class BedrockStudioUnitTests {
         val settingsStore = SettingsDataStore(context, json)
         workspaceManager = ProjectWorkspaceManager(context, db.projectDao(), db.filePinDao(), settingsStore, json)
         validator = AddonValidator(json)
-        archiveManager = AddonArchiveManager(context, workspaceManager, validator, json)
+        archiveManager = AddonArchiveManager(context, workspaceManager, validator, settingsStore, json)
     }
 
     @After

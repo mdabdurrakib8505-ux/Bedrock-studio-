@@ -3,6 +3,7 @@ package com.example.data.archive
 import android.content.Context
 import android.net.Uri
 import com.example.core.database.ProjectEntity
+import com.example.core.datastore.SettingsDataStore
 import com.example.core.model.AddonProject
 import com.example.core.model.ArchiveProgress
 import com.example.core.model.ConflictResolution
@@ -10,11 +11,13 @@ import com.example.core.model.ExportFormat
 import com.example.core.model.ImportConflict
 import com.example.core.model.ImportReport
 import com.example.core.model.MinecraftTargetVersion
+import com.example.core.model.ValidationSeverity
 import com.example.data.validation.AddonValidator
 import com.example.data.workspace.ProjectWorkspaceManager
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
@@ -44,8 +47,12 @@ class AddonArchiveManager @Inject constructor(
     @ApplicationContext private val context: Context,
     private val workspaceManager: ProjectWorkspaceManager,
     private val validator: AddonValidator,
+    private val settingsDataStore: SettingsDataStore,
     private val json: Json
 ) {
+    init {
+        validator.loadCatalogFromAssets(context)
+    }
 
     fun unzipSafely(
         input: InputStream,
@@ -168,20 +175,29 @@ class AddonArchiveManager @Inject constructor(
                 return@flow
             }
 
+            onProgress?.invoke(ArchiveProgress(0, 0L, displayName, phase = "Unpacking"))
             context.contentResolver.openInputStream(uri)?.use { input ->
                 unzipSafely(input, tempDir, isCancelled = isCancelled, onProgress = onProgress)
             } ?: throw IOException("Unable to read archive stream")
 
-            // Handle nested .mcpack inside .mcaddon
-            tempDir.listFiles()?.filter { it.isFile && (it.name.endsWith(".mcpack", true) || it.name.endsWith(".zip", true)) }
-                ?.forEach { nested ->
+            // Handle nested .mcpack / .zip inside .mcaddon (recursive depth <= 2, preserving .geo.zip inside models/)
+            onProgress?.invoke(ArchiveProgress(0, 0L, "Checking nested packs...", phase = "Detecting packs"))
+            tempDir.walkTopDown().maxDepth(3)
+                .filter { f ->
+                    f.isFile &&
+                        (f.name.endsWith(".mcpack", true) || f.name.endsWith(".zip", true)) &&
+                        !f.name.endsWith(".geo.zip", true) &&
+                        !f.path.replace('\\', '/').contains("/models/")
+                }
+                .toList()
+                .forEach { nested ->
                     if (isCancelled()) throw IOException("Archive import cancelled by user")
-                    val subDir = File(tempDir, nested.nameWithoutExtension)
+                    val subDir = File(nested.parentFile, nested.nameWithoutExtension)
                     nested.inputStream().use { unzipSafely(it, subDir, isCancelled = isCancelled, onProgress = onProgress) }
                     nested.delete()
                 }
 
-            val manifests = tempDir.walkTopDown().filter { it.isFile && it.name == "manifest.json" }.toList()
+            val manifests = tempDir.walkTopDown().filter { it.isFile && it.name.equals("manifest.json", ignoreCase = true) }.toList()
             val warnings = mutableListOf<String>()
             var bpSourceDir: File? = null
             var rpSourceDir: File? = null
@@ -201,6 +217,7 @@ class AddonArchiveManager @Inject constructor(
                 warnings += "No manifest.json found; imported files into workspace root."
             }
 
+            onProgress?.invoke(ArchiveProgress(0, 0L, "Copying pack files...", phase = "Indexing"))
             val projId = targetProject?.id ?: "proj_${UUID.randomUUID().toString().take(8)}"
             val cleanTitle = displayName.substringBeforeLast('.').ifBlank { "Imported Addon" }
             val projRoot = targetProject?.let { File(it.rootPath) }
@@ -243,7 +260,7 @@ class AddonArchiveManager @Inject constructor(
                 copyPack(tempDir, projRoot)
             }
 
-            val savedProject = targetProject ?: workspaceManager.upsertImportedProject(
+            val savedBase = targetProject ?: workspaceManager.upsertImportedProject(
                 ProjectEntity(
                     id = projId,
                     name = cleanTitle,
@@ -255,20 +272,49 @@ class AddonArchiveManager @Inject constructor(
                 )
             )
 
-            val issues = validator.validateProject(savedProject)
+            onProgress?.invoke(ArchiveProgress(importedCount, 0L, "Running Bedrock checks...", phase = "Validating"))
+            val detectedVer = validator.detectProjectTargetVersion(savedBase)
+            settingsDataStore.updateProjectValidationOverride(savedBase.id) { prev ->
+                prev.copy(detectedVersionLabel = detectedVer)
+            }
+            val savedProject = savedBase.copy(detectedVersionLabel = detectedVer)
+            val currentSettings = settingsDataStore.settingsFlow.first()
+            val issues = validator.validateProject(savedProject, currentSettings)
+            val groups = validator.groupDiagnostics(issues)
+            val contentCounts = validator.countAddonContent(savedProject)
+            val (bpPackName, rpPackName) = validator.readPackDisplayNames(savedProject)
+            val uuidHealthy = issues.none { it.ruleCode.contains("UUID") }
             val missing = issues.filter { it.ruleCode.contains("MISSING") }.map { "${it.filePath}: ${it.message}" }
+            val hasActionable = warnings.isNotEmpty() || issues.any {
+                it.severity == ValidationSeverity.ERROR || it.severity == ValidationSeverity.WARNING
+            }
 
             emit(
                 Result.success(
                     ImportReport(
                         projectId = savedProject.id,
                         projectName = savedProject.name,
-                        detectedBp = bpSourceDir != null,
-                        detectedRp = rpSourceDir != null,
+                        detectedBp = bpSourceDir != null || File(projRoot, bpName).exists(),
+                        detectedRp = rpSourceDir != null || File(projRoot, rpName).exists(),
                         importedFilesCount = importedCount,
                         skippedFilesCount = skippedCount,
                         warnings = warnings + issues.map { "[${it.severity}] ${it.filePath}: ${it.message}" },
-                        missingFiles = missing
+                        missingFiles = missing,
+                        detectedVersionLabel = "Auto ($detectedVer)",
+                        bpPackName = bpPackName,
+                        rpPackName = rpPackName,
+                        uuidHealthy = uuidHealthy,
+                        entityCount = (contentCounts["Entities (BP)"] ?: 0) + (contentCounts["Client Entities (RP)"] ?: 0),
+                        modelCount = contentCounts["Models"] ?: 0,
+                        textureCount = contentCounts["Textures"] ?: 0,
+                        scriptCount = contentCounts["Scripts"] ?: 0,
+                        soundCount = File(File(projRoot, rpName), "sounds").let { sd ->
+                            if (sd.exists()) sd.walkTopDown().count { it.isFile } else 0
+                        },
+                        contentCounts = contentCounts,
+                        issues = issues,
+                        diagnosticGroups = groups,
+                        hasActionableProblems = hasActionable
                     )
                 )
             )
@@ -285,8 +331,9 @@ class AddonArchiveManager @Inject constructor(
         bumpPatchVersion: Boolean,
         ignoreWarnings: Boolean = true
     ): Result<File> = withContext(Dispatchers.IO) {
-        val issues = validator.validateProject(project)
-        val errors = issues.filter { it.severity == com.example.core.model.ValidationSeverity.ERROR }
+        val currentSettings = settingsDataStore.settingsFlow.first()
+        val issues = validator.validateProject(project, currentSettings)
+        val errors = issues.filter { it.severity == ValidationSeverity.ERROR }
         if (errors.isNotEmpty()) {
             return@withContext Result.failure(
                 IllegalStateException("Export blocked by ${errors.size} validation error(s): ${errors.first().message}")

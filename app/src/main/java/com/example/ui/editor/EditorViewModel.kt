@@ -193,6 +193,45 @@ class EditorViewModel @Inject constructor(
         viewModelScope.launch {
             sharedState.openTaskRunnerEvents.collect { _uiState.update { it.copy(showTaskRunner = true) } }
         }
+        viewModelScope.launch {
+            sharedState.projectDeletedEvents.collect { deletedId ->
+                val activeId = _uiState.value.activeProject?.id
+                if (activeId == deletedId) {
+                    fileLoadJob?.cancel()
+                    autoSaveJob?.cancel()
+                    cursorIntelJob?.cancel()
+                    largeSearchJob?.cancel()
+                    ghostJob?.cancel()
+                    aiJob?.cancel()
+                    closeAllSessions()
+                    navBackStack.clear(); navForwardStack.clear(); currentNavLocation = null
+                    _uiState.update { s ->
+                        EditorUiState(
+                            activeProject = null,
+                            profiles = s.profiles,
+                            activeProfile = s.activeProfile,
+                            keyReadyMap = s.keyReadyMap
+                        )
+                    }
+                    sharedState.updateActiveEditorPath(null)
+                }
+                clearRecoveryForProject(deletedId)
+            }
+        }
+    }
+
+    private fun clearRecoveryForProject(projectId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            recoveryDir.listFiles()
+                ?.filter { it.name.startsWith("${projectId}_") }
+                ?.forEach { it.delete() }
+        }
+    }
+
+    private fun publishDirtyCount() {
+        val proj = _uiState.value.activeProject ?: return
+        val dirtyCount = _uiState.value.tabs.count { it.isDirty }
+        sharedState.updateDirtyTabCount(proj.id, dirtyCount)
     }
 
     fun getSession(relativePath: String): SoraTabSession? = tabPool.get(relativePath)
@@ -488,6 +527,7 @@ class EditorViewModel @Inject constructor(
                 ghostSuggestion = null
             )
         }
+        publishDirtyCount()
         scheduleAutoSaveAndLint(idx)
         scheduleGhostSuggestion()
     }
@@ -597,6 +637,7 @@ class EditorViewModel @Inject constructor(
                     if (idx in list.indices) list[idx] = list[idx].copy(isDirty = false)
                     s.copy(tabs = list, statusMessage = "Saved ${tab.fileName} (${tab.eol} • ${tab.encoding})")
                 }
+                publishDirtyCount()
                 persistSession()
                 refreshFileIntelligence()
             }.onFailure { err ->
@@ -754,7 +795,8 @@ class EditorViewModel @Inject constructor(
     fun scanAllProjectProblems() {
         val proj = _uiState.value.activeProject ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            val all = validator.validateProject(proj) + EditorOperations.detectProjectHygieneIssues(proj)
+            val st = settingsFlow.value
+            val all = validator.validateProject(proj, st) + EditorOperations.detectProjectHygieneIssues(proj)
             _uiState.update { it.copy(projectProblems = all) }
         }
     }
@@ -1129,7 +1171,8 @@ class EditorViewModel @Inject constructor(
         }
         val content = readActiveFullTextIfSafe() ?: return
         viewModelScope.launch(Dispatchers.Default) {
-            val issues = validator.validateSingleFile(proj, tab.relativePath, content)
+            val st = settingsFlow.value
+            val issues = validator.validateSingleFile(proj, tab.relativePath, content, st)
             val outline = EditorOperations.extractOutline(content, tab.fileType)
             _uiState.update { it.copy(issues = issues, diagnosticsCount = issues.size, outlineItems = outline) }
         }
@@ -1150,8 +1193,9 @@ class EditorViewModel @Inject constructor(
     }
 
     private fun recoveryFileFor(relativePath: String): File {
+        val projPrefix = _uiState.value.activeProject?.id ?: "global"
         val safeName = relativePath.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-        return File(recoveryDir, "${safeName}.rec")
+        return File(recoveryDir, "${projPrefix}_${safeName}.rec")
     }
 
     private fun closeAllSessions() {

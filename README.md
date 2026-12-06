@@ -5,66 +5,69 @@ A mobile IDE for creating, editing, packaging, previewing, and versioning **Mine
 ---
 
 ## Features
-- **Project & File Manager**: Paired Behavior Pack (BP) + Resource Pack (RP) workspace, 5 starter templates (Blank, Custom Entity, Custom Item, Custom Block, Script API), auto-generated `manifest.json` UUIDs, hierarchical tree view, search/sort/filter, multi-select copy/move/delete with undo, pack structure auto-repair, one-tap Build & Install into Minecraft, and SAF / Google Drive workspace backup & restore.
-- **Import / Export**: Zip-slip safe `.mcaddon`, `.mcpack`, `.zip`, and `.bbmodel` import with conflict resolution (`Overwrite` / `Keep Both` / `Skip`) and import report; pre-validated export with optional patch version bump.
-- **Code IDE (Sora-Editor)**: Built on `io.github.rosemoe:editor-bom` (`sora-editor` + `sora-language-textmate`) wrapped cleanly inside Compose without hoarding full document strings in Compose state. Features TextMate grammars (JSON, JS/TS, custom Molang, `.mcfunction`, and `.lang`), bounded 5-tab LRU pool with dirty-tab spill recovery, streaming `InputStream`/`ContentIO` file opening with cancel + atomic temp-file save, sparse `LargeTextDocument` paged fallback for 50–200 MB+ files, automatic **Large File Mode** with "Enable full features" override, diagnostics gutter markers, font ligatures, pinch zoom, regex find/replace, snippets, UUID generator, and AI inline diff/edit actions.
+- **Project & File Manager**:
+  - Paired Behavior Pack (BP) + Resource Pack (RP) workspace, 5 starter templates (Blank, Custom Entity, Custom Item, Custom Block, Script API), auto-generated `manifest.json` UUIDs, hierarchical tree view, search/sort/filter, multi-select copy/move/delete with undo, **Project Overview** modal, **Rename**, **Duplicate**, multi-project batch delete, and a **30-day Trash** bin (`files/trash/`) with 10-second Undo snackbar.
+  - Dependency-aware impact confirmation before deleting or renaming referenced files.
+  - One-tap Build & Install into Minecraft plus SAF / workspace backup bundles.
+- **Smart Import / Export & Version Validation**:
+  - Zip-slip safe `.mcaddon`, `.mcpack`, `.zip`, `.bbmodel`, and nested `.geo.zip` import with 4-step live progress UI (`Unpacking` -> `Detecting packs` -> `Indexing` -> `Validating`).
+  - **Zero False Version Warnings**: External version catalog (`assets/validation/minecraft_versions.json`) supporting `AUTO` (reads `min_engine_version` & `format_version`), `LATEST`, and `PINNED` modes without flagging custom Bedrock components/events.
+  - **Redesigned Import Report Dialog**: Unclipped multi-line title, BP/RP pack names & UUID health, content breakdown, severity filter chips, collapsible rule groups with per-rule Ignore & jump-to-file, plus auto-skip with concise Snackbar confirmation when an archive imports cleanly.
+- **Code IDE (Sora-Editor)**:
+  - Built on `io.github.rosemoe:editor-bom` (`sora-editor` + `sora-language-textmate`) wrapped cleanly inside Compose without hoarding full document strings in Compose state.
+  - TextMate grammars (JSON, JS/TS, custom Molang, `.mcfunction`, and `.lang`), bounded 5-tab LRU pool with dirty-tab spill recovery, streaming file opening, sparse `LargeTextDocument` paged fallback for 50–200 MB+ files, diagnostics gutter markers, regex find/replace, snippets, and AI inline diff/edit actions.
 - **3D Model Viewer (OpenGL ES 3.0) & Offline Blockbench**:
-  - **Streaming Zero-DOM Parser**: `android.util.JsonReader` parses `minecraft:geometry` (1.12+, multi-geometry picker), legacy `1.8.0` `geometry.*`, and `.bbmodel` (`elements` + `outliner`) directly into compact primitive vertex/32-bit index buffers (`BakedModelMesh`) without retaining giant JSON ASTs, plus optional **Simplified View** above 15,000 cubes.
-  - **Single-Draw-Call Batched ES 3.0 Renderer**: All cubes batch into a single `VAO`/`VBO`/`GL_UNSIGNED_INT` `EBO` with `GL_RGBA32F` bone-matrix texture + `texelFetch` GPU skinning (plus CPU fallback) and `MolangEvaluator` (`query.*`, `math.*`, `catmullrom` keyframes).
-  - **Fixed Colours, UVs & Textures**: Exact Bedrock box-UV cross unwrapping & per-face UVs (`mirror`, `inflate`, `uv_size`, UV rotation), client entity & render-controller texture auto-pairing + device **Photo Picker** (`PickVisualMedia`), `inJustDecodeBounds` downsampling (>2048px), `GL_NEAREST` / `GL_CLAMP_TO_EDGE` with cutout alpha & double-sided toggle, hemispherical/directional lighting, 6 display modes (`Textured`, `Solid`, `Bones`, `UV Checker`, `Normals`, `Wireframe`), and automatic texture re-upload across EGL context recreation.
-  - **Interactive Tools**: Inertial orbit/pan/zoom, Reset Camera, tap-to-pick bone highlight, bone visibility & solo toggles, JSON line jump, live pivot/origin/size JSON writeback, live FPS/memory stats HUD, screenshot & turntable GIF export, plus bundled offline Blockbench-compatible WebView studio.
-- **Asset & Debugging Tools**: Multi-layer pixel PNG editor, `pack_icon.png` generator, `.lang` editor with missing-key detection, audio trimmer & `.ogg` exporter, visual recipe & loot table editors, entity AI behavior visualizer, and Minecraft version converter.
-- **Version History, GitHub CI/CD & Provider-Agnostic AI**: Compressed snapshots, unified/side-by-side diffs, encrypted PAT / OAuth Device Flow, atomic commits, GitHub Actions APK builder, and multi-provider SSE AI agent with plan-first diff approval cards.
+  - **Full `poly_mesh` + Cube Rendering**: Triangulates quads & n-gons (`positions`, `normals`, `uvs`, `polys`), handles normalized and pixel UVs, mixes cubes + `poly_mesh` inside the same bone/model, and extracts `.geo.zip` archives cleanly.
+  - **Dynamic Bounding-Sphere Framing**: Automatically fits tiny props (`0.2` units) and colossal titans (`200+` units) with adaptive camera distance, near/far planes, zoom bounds, and adaptive ground grid.
+  - **Clean Viewport UX**: Bottom-Start Stats HUD separated from Top-End toolbar, 1 searchable Model Picker + 1 searchable Animation Picker, consolidated Display Mode dropdown & `More Tools` menu, 3D Bone Locator markers + dismissible pill, Texture Provenance chip (`client_entity`, `render_controller`, `stem`, `manual`), and bundled offline Blockbench studio via `WebViewAssetLoader`.
+- **Entity & Attachables Preview** (`Models` -> `Entity`):
+  - Evaluates RP `client_entity`, `attachables`, `render_controllers` (including Molang conditions, array lookups, `part_visibility`), `animation_controllers` state machines, `materials`, linked BP `minecraft:scale` & `minecraft:collision_box`, per-bone "driven by" badges, missing-link `"Fix link"` stub creator, and synced `v.*`/`q.*` sliders.
+- **Molang AST Evaluator & Playground** (`Models` -> `Molang`):
+  - Full recursive-descent Lexer + AST Parser + Evaluator (`'string'` literals, arrays `[a,b]`, structs `v.a.b`, `??`, `?:`, `->`, `;`, `loop`, `for_each`, `break`/`continue`/`return`, degree `math.*`, character-accurate error offsets).
+  - Live waveform `Canvas` plot (`0s..4s`), presets, Bedrock reference, **Molang Finder** (`file:line` jump), and AI `Explain`/`Fix`/`Write` actions.
+- **Dependency Graph** (`Models` -> `Graph` + Command Palette):
+  - Incremental cached indexer for 19 Bedrock asset node types + edges, off-main-thread clustered layout, pan/zoom `Canvas` with LOD labels, filter chips, node inspection & Isolate mode, Insights (`Broken`, `Orphans`, `Duplicates`, `Cycles`), PNG/SVG/Mermaid/JSON export, and compact Graph Summary injection into AI agent context.
+- **Version History, GitHub CI/CD & Provider-Agnostic AI**:
+  - Compressed snapshots, unified/side-by-side diffs, encrypted PAT / OAuth Device Flow, GitHub Actions APK builder, and multi-provider SSE AI agent with Keystore-encrypted keys.
 
 ---
 
-## Dependency & Asset Notes
-- **Sora-Editor**: `io.github.rosemoe:editor-bom:0.24.4` (`editor`, `language-textmate`) with JDK 17 core library desugaring (`com.android.tools:desugar_jdk_libs:2.1.5`).
-- **TextMate Grammars & Themes**: Bundled under `app/src/main/assets/textmate/` (`languages.json`, JSON, JavaScript/TypeScript, Molang, `.mcfunction`, `.lang`, and `obsidian-dark`, `amoled-dark`, `daylight` themes).
-- **OpenGL ES 3.0**: Uses `android.opengl.GLES30` (`GLSurfaceView.setEGLContextClientVersion(3)`) compatible with Android API 26+.
+## Manual Verification Checklist
+1. **Model Viewer (`poly_mesh`, Colossal Titans & Clean Controls)**:
+   - Open a pure `poly_mesh` model (0 cubes) -> verify triangles, UVs, and skinning render smoothly and `Stats HUD` displays `c / p / tri` without overlapping toolbar icons.
+   - Open a `200`-unit model (`Pure Titans` scale) -> verify auto-framing places the whole entity cleanly in view and grid scales smoothly without clipping.
+   - Tap the locator pill -> toggle 3D bone locators on/off or dismiss the pill cleanly.
+2. **Import & False Version Warnings**:
+   - Import a modern add-on (`min_engine_version` `1.26.60`, `format_version` `1.21.90`) under default `AUTO` validation mode -> verify 0 false version warnings and auto-skip dialog when clean.
+   - Switch target to `PINNED` (`1.21.0`) from the clickable top-bar badge -> verify version notices appear as `INFO` (not `WARNING`), collapsible by `ruleCode` inside `ImportReportDialog`.
+3. **Project Removal, Undo & 30-Day Trash**:
+   - Tap `X` on a project chip -> test `"Remove from list only"`, `"Export backup then delete"`, and `"Delete project and files"`.
+   - Tap **Undo** on the 10s snackbar or open **Settings -> Storage, 30-Day Trash & Backup** to restore or permanently purge.
+4. **Entity Preview, Molang Playground & Dependency Graph**:
+   - Switch `Models` segmented control between `Viewer`, `Entity`, `Molang`, and `Graph`:
+     - Verify Entity renders with scale/hitbox readout, controller state chips, and live `v.*`/`q.*` sliders.
+     - Test a complex Molang expression (`loop`, `??`, `for_each`), verify waveform curve + **Molang Finder** line jump.
+     - Pan/zoom **Dependency Graph**, inspect **Insights** (`Broken`, `Orphans`, `Duplicates`, `Cycles`), and export SVG/JSON/Mermaid/PNG.
 
 ---
 
 ## Setup & Building Locally
 
 ### Prerequisites
-- JDK 17+ / JDK 21 (pinned in CI)
+- JDK 21
 - Android SDK (API 36)
 
 ```bash
-./gradlew assembleDebug
-./gradlew testDebugUnitTest
+gradle testDebugUnitTest
+gradle assembleDebug
 ```
 
 ---
 
-## Manual Verification Checklist
-1. **Large Code Editor**:
-   - Open a small `.json` / `.js` / `.mcfunction` / `.lang` file -> verify TextMate highlighting, line numbers, diagnostics markers, and undo/redo.
-   - Open a 10 MB+ file -> verify streaming progress bar, automatic Large File Mode banner + "Enable full features" override, smooth scrolling, and atomic save.
-   - Open 8+ tabs -> verify LRU eviction preserves dirty edits cleanly and memory stays flat.
-2. **3D Model Viewer**:
-   - Load a multi-bone entity `.geo.json` -> verify crisp pixel colors (no pitch-black faces), correct box/per-face UVs, lighting shading, and paired RP texture.
-   - Switch between `Textured`, `Solid`, `Bones`, `UV Checker`, `Normals`, and `Wireframe` display modes + background presets.
-   - Test Photo Picker (`Pick Texture`), bone hide/solo eye toggles, tap-on-model bone pick, Molang animation playback/scrub/loop, Reset Camera, and backgrounding/resuming the app to verify texture reload.
-   - Open a complex/high-cube model or toggle Simplified View -> verify smooth 1-draw-call rendering and live Stats HUD (`fps`, `cubes`, `verts`, `dc`, `tex`, `MB`, `ms`).
-
----
-
-## Adding AI Provider API Keys
-1. Open the **AI** tab and tap the **Settings** gear icon.
-2. Select a provider preset (**Google Gemini**, **OpenAI**, **Anthropic**, **OpenRouter**, or **Custom**), enter any model ID, and paste your API key.
-3. Tap **Test** to verify connectivity and **Save**. Keys are stored exclusively in `EncryptedSharedPreferences` backed by Android Keystore (`AES256_GCM`) and are never logged or exported.
-
----
-
 ## Bundling Blockbench Offline
-Bedrock Studio ships with an offline voxel modeling studio at `app/src/main/assets/blockbench/index.html` served securely via `WebViewAssetLoader` (all remote network access and `file://` URLs are disabled).  
-To replace it with a custom build of Blockbench Web:
-1. Build Blockbench for web (`npm run build`) and copy the static `dist/` contents into `app/src/main/assets/blockbench/`.
-2. Include an adapter calling `window.BedrockBridge.getInitialModelJson()`, `saveBedrockGeometry(json)`, and `saveBbModel(json)`.
+Bedrock Studio ships with an offline voxel modeling studio at `app/src/main/assets/blockbench/index.html` served securely via `WebViewAssetLoader` (all remote network access and `file://` URLs are disabled).
 
 ---
 
 ## Building APK with GitHub Actions
-`.github/workflows/build.yml` runs unit tests and builds a debug APK artifact (`bedrock-studio-debug-apk`) on every push, pull request, or manual `workflow_dispatch` run, plus signed release APK + AAB builds on tags matching `v*`.
+`.github/workflows/build.yml` runs unit tests (`testDebugUnitTest`) and builds a debug APK artifact (`bedrock-studio-debug-apk`) on every push, pull request, or manual `workflow_dispatch` run, plus signed release APK + AAB builds on tags matching `v*`.

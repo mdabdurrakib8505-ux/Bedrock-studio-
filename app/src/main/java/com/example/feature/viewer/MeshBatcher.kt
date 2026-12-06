@@ -20,6 +20,15 @@ import kotlin.math.sqrt
  * Indices use 32-bit unsigned ints ([IntBuffer]) so models with 25,000+ cubes (600,000+ vertices)
  * batch into ONE single OpenGL ES 3.0 `glDrawElements` call with zero 16-bit overflow.
  */
+data class BakedLocatorMeta(
+    val boneName: String,
+    val boneIndex: Int,
+    val name: String,
+    val x: Float,
+    val y: Float,
+    val z: Float
+)
+
 data class BakedModelMesh(
     val identifier: String,
     val formatVersion: String,
@@ -40,9 +49,13 @@ data class BakedModelMesh(
     val boundingMax: FloatArray,
     val warnings: List<String> = emptyList(),
     val parseBakeMs: Long = 0L,
-    val isSimplified: Boolean = false
+    val isSimplified: Boolean = false,
+    val polyCount: Int = 0,
+    val locators: List<BakedLocatorMeta> = emptyList(),
+    val diagnosticsNote: String = ""
 ) {
     val boneCount: Int get() = bones.size
+    val primitiveCount: Int get() = cubeCount + polyCount
     val nativeBytesEstimate: Long
         get() = (vertices.size.toLong() * 4L) + (triangleIndices.size.toLong() * 4L) + (edgeIndices.size.toLong() * 4L)
 
@@ -248,7 +261,8 @@ data class BakedBoneMeta(
     val minZ: Float,
     val maxX: Float,
     val maxY: Float,
-    val maxZ: Float
+    val maxZ: Float,
+    val polyCount: Int = 0
 )
 
 /**
@@ -270,8 +284,11 @@ class MeshBatchBuilder(
     private var edgeCount = 0
 
     private val bonesMeta = ArrayList<BakedBoneMeta>(64)
+    private val locatorsMeta = ArrayList<BakedLocatorMeta>(16)
     private var cubeTotal = 0
+    private var polyTotal = 0
     val bakedCubeCount: Int get() = cubeTotal
+    val bakedPolyCount: Int get() = polyTotal
 
     private var bbMinX = Float.POSITIVE_INFINITY
     private var bbMinY = Float.POSITIVE_INFINITY
@@ -292,7 +309,8 @@ class MeshBatchBuilder(
         cubeCount: Int,
         jsonLine: Int,
         minX: Float, minY: Float, minZ: Float,
-        maxX: Float, maxY: Float, maxZ: Float
+        maxX: Float, maxY: Float, maxZ: Float,
+        polyCount: Int = 0
     ): Int {
         val idx = bonesMeta.size
         bonesMeta += BakedBoneMeta(
@@ -307,23 +325,120 @@ class MeshBatchBuilder(
             cubeCount = cubeCount,
             jsonLine = jsonLine,
             minX = minX, minY = minY, minZ = minZ,
-            maxX = maxX, maxY = maxY, maxZ = maxZ
+            maxX = maxX, maxY = maxY, maxZ = maxZ,
+            polyCount = polyCount
         )
         return idx
+    }
+
+    fun addLocator(boneName: String, boneIndex: Int, name: String, x: Float, y: Float, z: Float) {
+        locatorsMeta += BakedLocatorMeta(boneName = boneName, boneIndex = boneIndex, name = name, x = x, y = y, z = z)
     }
 
     fun updateBoneBoundsAndCount(
         boneIndex: Int,
         cubeCount: Int,
         minX: Float, minY: Float, minZ: Float,
-        maxX: Float, maxY: Float, maxZ: Float
+        maxX: Float, maxY: Float, maxZ: Float,
+        polyCount: Int = 0
     ) {
         val old = bonesMeta[boneIndex]
         bonesMeta[boneIndex] = old.copy(
             cubeCount = cubeCount,
             minX = minX, minY = minY, minZ = minZ,
-            maxX = maxX, maxY = maxY, maxZ = maxZ
+            maxX = maxX, maxY = maxY, maxZ = maxZ,
+            polyCount = polyCount
         )
+    }
+
+    fun emitPolyMesh(
+        boneIndex: Int,
+        texW: Int,
+        texH: Int,
+        positions: List<FloatArray>,
+        normals: List<FloatArray>,
+        uvs: List<FloatArray>,
+        normalizedUvs: Boolean,
+        polys: List<List<IntArray>>
+    ): Int {
+        if (positions.isEmpty() || polys.isEmpty()) return 0
+        val invW = 1f / texW.coerceAtLeast(1).toFloat()
+        val invH = 1f / texH.coerceAtLeast(1).toFloat()
+        var emittedPolys = 0
+
+        for (poly in polys) {
+            if (poly.size < 3) continue
+            // Resolve polygon corner positions first so fallback normal works reliably
+            val nVerts = poly.size
+            val cornerBase = vertexCursor
+
+            // Fallback face normal from first 3 vertices
+            val p0 = positions.getOrNull(poly[0].getOrElse(0) { 0 }) ?: continue
+            val p1 = positions.getOrNull(poly[1].getOrElse(0) { 0 }) ?: continue
+            val p2 = positions.getOrNull(poly[2].getOrElse(0) { 0 }) ?: continue
+            val ux = p1[0] - p0[0]; val uy = p1[1] - p0[1]; val uz = p1[2] - p0[2]
+            val vx = p2[0] - p0[0]; val vy = p2[1] - p0[1]; val vz = p2[2] - p0[2]
+            var fnx = uy * vz - uz * vy
+            var fny = uz * vx - ux * vz
+            var fnz = ux * vy - uy * vx
+            val fLen = sqrt(fnx * fnx + fny * fny + fnz * fnz).coerceAtLeast(1e-5f)
+            fnx /= fLen; fny /= fLen; fnz /= fLen
+
+            var pushed = 0
+            for (vi in 0 until nVerts) {
+                val triple = poly[vi]
+                val pIdx = triple.getOrElse(0) { -1 }
+                val nIdx = triple.getOrElse(1) { -1 }
+                val uIdx = triple.getOrElse(2) { -1 }
+                val pos = positions.getOrNull(pIdx) ?: continue
+                val rawNorm = normals.getOrNull(nIdx)
+                val nx: Float
+                val ny: Float
+                val nz: Float
+                if (rawNorm != null && (rawNorm[0] != 0f || rawNorm[1] != 0f || rawNorm[2] != 0f)) {
+                    nx = rawNorm[0]; ny = rawNorm[1]; nz = rawNorm[2]
+                } else {
+                    nx = fnx; ny = fny; nz = fnz
+                }
+                val rawUv = uvs.getOrNull(uIdx)
+                val u: Float
+                val v: Float
+                if (rawUv != null) {
+                    if (normalizedUvs) {
+                        u = rawUv[0]
+                        v = 1f - rawUv[1]
+                    } else {
+                        u = rawUv[0] * invW
+                        v = rawUv[1] * invH
+                    }
+                } else {
+                    u = 0f; v = 0f
+                }
+                pushVertex(pos[0], pos[1], pos[2], nx, ny, nz, u, v, boneIndex, applyCubeRot = false)
+                pushed++
+            }
+            if (pushed < 3) continue
+
+            // Fan triangulate triangles, quads, and convex/general n-gons
+            val triFans = pushed - 2
+            ensureTriCapacity(triFans * 3)
+            for (k in 1 until pushed - 1) {
+                triIndices[triCount++] = cornerBase
+                triIndices[triCount++] = cornerBase + k
+                triIndices[triCount++] = cornerBase + k + 1
+            }
+
+            // Boundary wireframe lines
+            ensureEdgeCapacity(pushed * 2)
+            for (k in 0 until pushed) {
+                edgeIndices[edgeCount++] = cornerBase + k
+                edgeIndices[edgeCount++] = cornerBase + ((k + 1) % pushed)
+            }
+
+            emittedPolys++
+            polyTotal++
+        }
+        return emittedPolys
     }
 
     fun emitCube(
@@ -677,7 +792,8 @@ class MeshBatchBuilder(
         visibleBoundsHeight: Float,
         warnings: List<String>,
         parseBakeMs: Long,
-        isSimplified: Boolean
+        isSimplified: Boolean,
+        diagnosticsNote: String = ""
     ): BakedModelMesh {
         // Resolve bone parent indices in O(bones)
         val nameToIdx = HashMap<String, Int>(bonesMeta.size * 2)
@@ -702,8 +818,9 @@ class MeshBatchBuilder(
             boneColors[i * 4 + 3] = 1f
         }
 
-        val minArr = if (cubeTotal == 0) floatArrayOf(0f, 0f, 0f) else floatArrayOf(bbMinX, bbMinY, bbMinZ)
-        val maxArr = if (cubeTotal == 0) floatArrayOf(0f, 0f, 0f) else floatArrayOf(bbMaxX, bbMaxY, bbMaxZ)
+        val hasGeometry = (cubeTotal > 0 || polyTotal > 0) && bbMinX.isFinite()
+        val minArr = if (!hasGeometry) floatArrayOf(0f, 0f, 0f) else floatArrayOf(bbMinX, bbMinY, bbMinZ)
+        val maxArr = if (!hasGeometry) floatArrayOf(0f, 0f, 0f) else floatArrayOf(bbMaxX, bbMaxY, bbMaxZ)
 
         return BakedModelMesh(
             identifier = identifier,
@@ -725,7 +842,10 @@ class MeshBatchBuilder(
             boundingMax = maxArr,
             warnings = warnings,
             parseBakeMs = parseBakeMs,
-            isSimplified = isSimplified
+            isSimplified = isSimplified,
+            polyCount = polyTotal,
+            locators = locatorsMeta.toList(),
+            diagnosticsNote = diagnosticsNote
         )
     }
 

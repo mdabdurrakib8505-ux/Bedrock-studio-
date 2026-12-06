@@ -214,8 +214,8 @@ class ModelViewerAcceptanceTest {
         assertEquals("geometry.second", secondRes.selectedGeometryId)
         assertEquals(15f, secondRes.mesh!!.bones.first().bindRotY, 1e-4f)
         assertEquals(6, secondRes.mesh!!.triangleIndexCount) // Only 1 explicit face quad (2 tris = 6 indices)
-        assertTrue(secondRes.warnings.any { it.contains("locators", true) })
-        assertTrue(secondRes.warnings.any { it.contains("poly_mesh", true) })
+        assertEquals(1, secondRes.locatorsCount)
+        assertEquals(1, secondRes.mesh!!.locators.size)
 
         // Verify animation Molang + catmullrom streaming parser
         val animJson = """

@@ -16,33 +16,43 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Analytics
+import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CenterFocusStrong
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FilterCenterFocus
 import androidx.compose.material.icons.filled.Flip
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Gif
 import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.ImageSearch
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.ViewInAr
@@ -53,7 +63,10 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -83,6 +96,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
@@ -127,25 +141,28 @@ fun ModelsScreen(
     var glViewRef by remember { mutableStateOf<GLSurfaceView?>(null) }
     var inertiaJob by remember { mutableStateOf<Job?>(null) }
     var showPasteModal by remember { mutableStateOf(false) }
+    var showModelPicker by remember { mutableStateOf(false) }
+    var showAnimPicker by remember { mutableStateOf(false) }
+    var showTexturePicker by remember { mutableStateOf(false) }
+    var showDisplayMenu by remember { mutableStateOf(false) }
+    var showGeoVariantMenu by remember { mutableStateOf(false) }
+    var showMoreToolsMenu by remember { mutableStateOf(false) }
+    var boneTreeExpanded by remember { mutableStateOf(true) }
     var blockbenchInitialized by remember { mutableStateOf(false) }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri != null) {
-            viewModel.importPickedTextureUri(uri)
-        }
+        if (uri != null) viewModel.importPickedTextureUri(uri)
     }
 
     if (state.useBlockbenchMode) blockbenchInitialized = true
 
-    // Upload baked mesh whenever parsed mesh or reset token changes
     LaunchedEffect(state.bakedMesh, state.cameraResetToken) {
         renderer.setBakedMesh(state.bakedMesh, resetCamera = state.cameraResetToken > 0)
         glViewRef?.requestRender()
     }
 
-    // Sync lightweight renderer properties without recreating GLSurfaceView
     LaunchedEffect(
         state.selectedBoneIndex,
         state.hiddenBoneIndices,
@@ -157,6 +174,8 @@ fun ModelsScreen(
         state.wireframeOverlay,
         state.showGrid,
         state.showSteveRef,
+        state.showLocators,
+        state.useMipmaps,
         state.bakedMesh
     ) {
         val boneCount = state.bakedMesh?.boneCount ?: 0
@@ -169,10 +188,11 @@ fun ModelsScreen(
         renderer.wireframeOverlay = state.wireframeOverlay
         renderer.showGrid = state.showGrid
         renderer.showSteveReference = state.showSteveRef
+        renderer.showLocators = state.showLocators
+        renderer.useMipmaps = state.useMipmaps
         glViewRef?.requestRender()
     }
 
-    // Texture source loader (retained across backgrounding / GL context recreation)
     LaunchedEffect(state.selectedTexturePath, state.customTextureUriString) {
         val hasSrc = state.selectedTexturePath != null || state.customTextureUriString != null
         renderer.setTextureLoader(
@@ -181,21 +201,21 @@ fun ModelsScreen(
         glViewRef?.requestRender()
     }
 
-    // Animation sync + continuous render mode during playback
     LaunchedEffect(state.animations, state.activeAnimationIndex, state.animTimeSec, state.isPlaying) {
-        renderer.activeAnimation = state.animations.getOrNull(state.activeAnimationIndex)
+        renderer.activeAnimation = if (state.activeAnimationIndex >= 0) {
+            state.animations.getOrNull(state.activeAnimationIndex)
+        } else null
         renderer.animationTimeSec = state.animTimeSec
         glViewRef?.let { gv ->
-            gv.renderMode = if (state.isPlaying) {
+            gv.renderMode = if (state.isPlaying && state.activeAnimationIndex >= 0) {
                 GLSurfaceView.RENDERMODE_CONTINUOUSLY
             } else {
                 GLSurfaceView.RENDERMODE_WHEN_DIRTY
             }
-            if (!state.isPlaying) gv.requestRender()
+            if (!state.isPlaying || state.activeAnimationIndex < 0) gv.requestRender()
         }
     }
 
-    // GL lifecycle observer (pause/resume + native resource cleanup)
     DisposableEffect(lifecycleOwner, glViewRef) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -215,27 +235,41 @@ fun ModelsScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            SingleChoiceSegmentedButtonRow {
-                SegmentedButton(
-                    selected = !state.useBlockbenchMode,
-                    onClick = { viewModel.setBlockbenchMode(false) },
-                    shape = SegmentedButtonDefaults.itemShape(0, 2)
-                ) { Text("Native Viewer") }
-                SegmentedButton(
+        // Sub-mode switcher + Blockbench & Paste JSON actions
+        if (!state.isFullscreenViewport) {
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                SingleChoiceSegmentedButtonRow {
+                    ModelsSubMode.entries.forEachIndexed { idx, mode ->
+                        SegmentedButton(
+                            selected = !state.useBlockbenchMode && state.subMode == mode,
+                            onClick = { viewModel.setSubMode(mode) },
+                            shape = SegmentedButtonDefaults.itemShape(idx, ModelsSubMode.entries.size)
+                        ) {
+                            Text(mode.label, maxLines = 1)
+                        }
+                    }
+                }
+
+                FilterChip(
                     selected = state.useBlockbenchMode,
-                    onClick = { viewModel.setBlockbenchMode(true) },
-                    shape = SegmentedButtonDefaults.itemShape(1, 2)
-                ) { Text(if (state.hasUnsavedBlockbenchEdits) "Blockbench *" else "Blockbench") }
+                    onClick = { viewModel.setBlockbenchMode(!state.useBlockbenchMode) },
+                    label = {
+                        Text(
+                            if (state.hasUnsavedBlockbenchEdits) "Blockbench (Unsaved)" else "Blockbench",
+                            color = if (state.hasUnsavedBlockbenchEdits) StudioWarning else Color.Unspecified,
+                            maxLines = 1
+                        )
+                    }
+                )
+                OutlinedButton(onClick = { showPasteModal = true }) { Text("Paste JSON") }
             }
-            OutlinedButton(onClick = { showPasteModal = true }) { Text("Paste JSON") }
         }
 
         state.statusMessage?.let { msg ->
@@ -245,25 +279,12 @@ fun ModelsScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(msg, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                    Text(msg, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f), maxLines = 2)
                     TextButton(onClick = { viewModel.clearStatus() }) { Text("OK") }
-                }
-            }
-        }
-
-        // Model selector chips
-        if (state.modelFiles.isNotEmpty()) {
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                itemsIndexed(state.modelFiles) { _, path ->
-                    FilterChip(
-                        selected = state.selectedModelPath == path,
-                        onClick = { viewModel.loadModelFile(path) },
-                        label = { Text(path.substringAfterLast('/')) }
-                    )
                 }
             }
         }
@@ -286,230 +307,528 @@ fun ModelsScreen(
             }
 
             if (!state.useBlockbenchMode) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(MaterialTheme.colorScheme.background),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    // Errors / Warnings / Simplified fallback banner
-                    state.parseError?.let { err ->
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = CardDefaults.cardColors(containerColor = StudioError.copy(alpha = 0.14f))
-                        ) {
-                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text("Model Parse Error (Line ${state.parseErrorLine})", color = StudioError, fontWeight = FontWeight.Bold)
-                                Text(err, style = MaterialTheme.typography.bodySmall)
-                            }
-                        }
+                when (state.subMode) {
+                    ModelsSubMode.ENTITY -> {
+                        EntityPreviewPanel(
+                            project = state.activeProject,
+                            catalog = state.entityCatalog,
+                            selectedEntityId = state.selectedEntityId,
+                            onSelectEntity = { viewModel.selectEntityPreview(it) },
+                            onLoadEntityGeometryAndTexture = { gFile, gId, tFile, aId ->
+                                viewModel.loadEntityGeometryAndTexture(gFile, gId, tFile, aId)
+                            },
+                            onOpenFile = { path, line -> viewModel.openFileInCode(path, line) },
+                            onFixMissingLink = { viewModel.fixMissingEntityLink(it) },
+                            sharedVars = viewModel.sharedMolangVars,
+                            renderer = renderer,
+                            bakedMesh = state.bakedMesh,
+                            steveRefEnabled = state.showSteveRef,
+                            onToggleSteveRef = { viewModel.toggleSteveRef() },
+                            engine = viewModel.entityPreviewEngine
+                        )
                     }
-
-                    state.glError?.let { glErr ->
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = CardDefaults.cardColors(containerColor = StudioError.copy(alpha = 0.14f))
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(10.dp).fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(glErr, color = StudioError, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                                TextButton(onClick = { viewModel.setGlError(null) }) { Text("Dismiss") }
-                            }
-                        }
+                    ModelsSubMode.MOLANG -> {
+                        MolangPlaygroundPanel(
+                            project = state.activeProject,
+                            workspaceManager = viewModel.workspaceManager,
+                            pendingRequest = state.pendingMolangRequest,
+                            onConsumeRequest = { viewModel.consumePendingMolangRequest() },
+                            sharedVars = viewModel.sharedMolangVars,
+                            onOpenInEditor = { path, line -> viewModel.openFileInCode(path, line) },
+                            onAskAiMolang = { prompt -> viewModel.askAiAboutMolang(prompt) }
+                        )
                     }
-
-                    if (state.recommendSimplified || state.warnings.isNotEmpty()) {
-                        Surface(
-                            color = StudioWarning.copy(alpha = 0.14f),
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier.fillMaxWidth()
+                    ModelsSubMode.GRAPH -> {
+                        DependencyGraphPanel(
+                            project = state.activeProject,
+                            graph = state.dependencyGraph,
+                            engine = viewModel.dependencyGraphEngine,
+                            exportsDir = viewModel.workspaceManager.exportsDir,
+                            onOpenFile = { path, line -> viewModel.openFileInCode(path, line) },
+                            onPreviewModel = { path -> viewModel.openPreviewModelFromGraph(path) }
+                        )
+                    }
+                    ModelsSubMode.VIEWER -> {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(MaterialTheme.colorScheme.background),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(Icons.Default.Warning, null, tint = StudioWarning, modifier = Modifier.size(16.dp))
-                                val summary = buildString {
-                                    if (state.recommendSimplified) {
-                                        append("Large model (${state.totalCubesInSource} cubes). ")
+                            // 1 Searchable Model Picker + Geometry Variant Picker + Locators Pill
+                            if (!state.isFullscreenViewport) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { showModelPicker = true },
+                                        modifier = Modifier.weight(1f).testTag("open_model_picker_btn")
+                                    ) {
+                                        Icon(Icons.Default.ViewInAr, null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.size(6.dp))
+                                        val labelName = state.selectedModelPath?.substringAfterLast('/') ?: "Select Model"
+                                        val primCount = state.bakedMesh?.primitiveCount ?: (state.totalCubesInSource + state.totalPolysInSource)
+                                        Text(
+                                            text = "$labelName ($primCount)",
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Icon(Icons.Default.KeyboardArrowDown, null, modifier = Modifier.size(16.dp))
                                     }
-                                    if (state.warnings.isNotEmpty()) {
-                                        append(state.warnings.first())
+
+                                    if (state.availableGeometries.size > 1) {
+                                        Box {
+                                            OutlinedButton(onClick = { showGeoVariantMenu = true }) {
+                                                Text(
+                                                    state.selectedGeometryId?.substringAfter("geometry.") ?: "Variant",
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Icon(Icons.Default.KeyboardArrowDown, null, modifier = Modifier.size(16.dp))
+                                            }
+                                            DropdownMenu(
+                                                expanded = showGeoVariantMenu,
+                                                onDismissRequest = { showGeoVariantMenu = false }
+                                            ) {
+                                                state.availableGeometries.forEach { gId ->
+                                                    DropdownMenuItem(
+                                                        text = { Text(gId.substringAfter("geometry.")) },
+                                                        onClick = {
+                                                            viewModel.selectGeometryVariant(gId)
+                                                            showGeoVariantMenu = false
+                                                        }
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
                                 }
-                                Text(summary, style = MaterialTheme.typography.labelSmall, modifier = Modifier.weight(1f))
-                                if (state.recommendSimplified || state.simplifiedView) {
-                                    TextButton(onClick = { viewModel.toggleSimplifiedView() }) {
-                                        Text(if (state.simplifiedView) "Full Detail" else "Simplified View")
+
+                                // Errors & Dismissible Locators Pill
+                                state.parseError?.let { err ->
+                                    Card(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        colors = CardDefaults.cardColors(containerColor = StudioError.copy(alpha = 0.14f))
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(10.dp).fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text("Model Issue (Line ${state.parseErrorLine})", color = StudioError, fontWeight = FontWeight.Bold)
+                                                Text(err, style = MaterialTheme.typography.bodySmall)
+                                            }
+                                            TextButton(onClick = { viewModel.setDiagnosticsSheetVisible(true) }) {
+                                                Text("Diagnostics")
+                                            }
+                                        }
                                     }
                                 }
-                            }
-                        }
-                    }
 
-                    // Multi-geometry variant switcher
-                    if (state.availableGeometries.size > 1) {
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(state.availableGeometries) { gId ->
-                                FilterChip(
-                                    selected = state.selectedGeometryId == gId,
-                                    onClick = { viewModel.selectGeometryVariant(gId) },
-                                    label = { Text(gId.substringAfter("geometry.")) }
-                                )
-                            }
-                        }
-                    }
-
-                    // OpenGL ES 3.0 3D Viewport with Orbit / 2-Finger Pan & Zoom / Tap Bone Pick / Inertia
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(255.dp)
-                            .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(14.dp))
-                            .pointerInput(state.bakedMesh) {
-                                awaitEachGesture {
-                                    val firstDown = awaitFirstDown(requireUnconsumed = false)
-                                    inertiaJob?.cancel()
-                                    val downPos = firstDown.position
-                                    var maxDist = 0f
-                                    var lastVelX = 0f
-                                    var lastVelY = 0f
-
-                                    do {
-                                        val event = awaitPointerEvent()
-                                        val pressed = event.changes.count { it.pressed }
-                                        if (pressed == 0) break
-
-                                        val centroid = event.calculateCentroid(useCurrent = true)
-                                        val dx = centroid.x - downPos.x
-                                        val dy = centroid.y - downPos.y
-                                        val d = kotlin.math.sqrt(dx * dx + dy * dy)
-                                        if (d > maxDist) maxDist = d
-
-                                        val pan = event.calculatePan()
-                                        val zoom = event.calculateZoom()
-
-                                        if (pressed >= 2) {
-                                            // 2-finger pinch zoom + view-space pan
-                                            renderer.distance = (renderer.distance / zoom.coerceIn(0.6f, 1.5f)).coerceIn(4f, 400f)
-                                            val yawRad = Math.toRadians(renderer.yawDeg.toDouble())
-                                            val rightX = cos(yawRad).toFloat()
-                                            val rightZ = -sin(yawRad).toFloat()
-                                            val panScale = renderer.distance * 0.0018f
-                                            renderer.targetX -= rightX * pan.x * panScale
-                                            renderer.targetZ -= rightZ * pan.x * panScale
-                                            renderer.targetY += pan.y * panScale
-                                            glViewRef?.requestRender()
-                                            event.changes.forEach { it.consume() }
-                                        } else if (pan.x != 0f || pan.y != 0f) {
-                                            val dyaw = pan.x * 0.36f
-                                            val dpitch = pan.y * 0.36f
-                                            renderer.yawDeg += dyaw
-                                            renderer.pitchDeg = (renderer.pitchDeg + dpitch).coerceIn(-86f, 86f)
-                                            lastVelX = dyaw
-                                            lastVelY = dpitch
-                                            glViewRef?.requestRender()
-                                            event.changes.forEach { it.consume() }
+                                state.glError?.let { glErr ->
+                                    Surface(
+                                        color = StudioError.copy(alpha = 0.14f),
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(glErr, color = StudioError, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                                            TextButton(onClick = { viewModel.setGlError(null) }) { Text("Dismiss") }
                                         }
-                                    } while (true)
+                                    }
+                                }
 
-                                    if (maxDist < 12f) {
-                                        // Tap-to-pick bone
-                                        val picked = renderer.pickBoneAtScreen(downPos.x, downPos.y)
-                                        if (picked != null) {
-                                            viewModel.selectBone(picked)
-                                        }
-                                    } else if (abs(lastVelX) > 0.25f || abs(lastVelY) > 0.25f) {
-                                        renderer.velYaw = lastVelX.coerceIn(-8f, 8f)
-                                        renderer.velPitch = lastVelY.coerceIn(-8f, 8f)
-                                        inertiaJob = scope.launch {
-                                            while (isActive && renderer.stepCameraInertia()) {
-                                                glViewRef?.requestRender()
-                                                delay(16)
+                                if (state.locatorsCount > 0 && !state.dismissedLocatorPill) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.secondaryContainer,
+                                        shape = RoundedCornerShape(20.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .clickable { viewModel.toggleShowLocators() },
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Icon(Icons.Default.Place, null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                                                Text(
+                                                    text = "${state.locatorsCount} bone locator(s) • 3D markers ${if (state.showLocators) "ON" else "OFF"} (tap)",
+                                                    style = MaterialTheme.typography.labelSmall
+                                                )
+                                            }
+                                            IconButton(onClick = { viewModel.dismissLocatorPill() }, modifier = Modifier.size(28.dp)) {
+                                                Icon(Icons.Default.Close, "Dismiss locator pill", modifier = Modifier.size(14.dp))
                                             }
                                         }
                                     }
                                 }
                             }
-                    ) {
-                        AndroidView(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .testTag("opengl_model_viewport"),
-                            factory = { ctx ->
-                                GLSurfaceView(ctx).apply {
-                                    setEGLContextClientVersion(3)
-                                    setEGLConfigChooser(8, 8, 8, 8, 16, 0)
-                                    setRenderer(renderer)
-                                    renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
-                                    glViewRef = this
+
+                            // Adaptive layout: side-by-side in wide/landscape, stacked in portrait
+                            BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                                val isWideLandscape = maxWidth >= 680.dp && !state.isFullscreenViewport
+                                val viewportModifier = if (state.isFullscreenViewport) {
+                                    Modifier.fillMaxSize()
+                                } else {
+                                    Modifier.fillMaxWidth().height(260.dp)
                                 }
-                            },
-                            update = { glViewRef = it }
+
+                                if (isWideLandscape) {
+                                    Row(modifier = Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        ViewportBox(
+                                            modifier = Modifier.weight(1.25f).fillMaxHeight(),
+                                            state = state,
+                                            renderer = renderer,
+                                            glViewRef = glViewRef,
+                                            onSetGlView = { glViewRef = it },
+                                            inertiaJob = inertiaJob,
+                                            onSetInertiaJob = { inertiaJob = it },
+                                            showMoreToolsMenu = showMoreToolsMenu,
+                                            onSetMoreToolsMenu = { showMoreToolsMenu = it },
+                                            viewModel = viewModel
+                                        )
+                                        Column(
+                                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            ControlsAndInspectorColumn(
+                                                modifier = Modifier.weight(1f),
+                                                state = state,
+                                                viewModel = viewModel,
+                                                showDisplayMenu = showDisplayMenu,
+                                                onSetDisplayMenu = { showDisplayMenu = it },
+                                                onOpenTexturePicker = { showTexturePicker = true },
+                                                onOpenAnimPicker = { showAnimPicker = true },
+                                                boneTreeExpanded = boneTreeExpanded,
+                                                onToggleBoneTree = { boneTreeExpanded = !boneTreeExpanded }
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        ViewportBox(
+                                            modifier = viewportModifier,
+                                            state = state,
+                                            renderer = renderer,
+                                            glViewRef = glViewRef,
+                                            onSetGlView = { glViewRef = it },
+                                            inertiaJob = inertiaJob,
+                                            onSetInertiaJob = { inertiaJob = it },
+                                            showMoreToolsMenu = showMoreToolsMenu,
+                                            onSetMoreToolsMenu = { showMoreToolsMenu = it },
+                                            viewModel = viewModel
+                                        )
+                                        if (!state.isFullscreenViewport) {
+                                            ControlsAndInspectorColumn(
+                                                modifier = Modifier.weight(1f),
+                                                state = state,
+                                                viewModel = viewModel,
+                                                showDisplayMenu = showDisplayMenu,
+                                                onSetDisplayMenu = { showDisplayMenu = it },
+                                                onOpenTexturePicker = { showTexturePicker = true },
+                                                onOpenAnimPicker = { showAnimPicker = true },
+                                                boneTreeExpanded = boneTreeExpanded,
+                                                onToggleBoneTree = { boneTreeExpanded = !boneTreeExpanded }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showModelPicker) {
+        ModelPickerDialog(
+            modelFiles = state.modelFiles,
+            summaries = state.modelSummaries,
+            selectedModelPath = state.selectedModelPath,
+            onSelectModel = { viewModel.loadModelFile(it) },
+            onDismiss = { showModelPicker = false }
+        )
+    }
+
+    if (showAnimPicker) {
+        AnimationPickerDialog(
+            animationFiles = state.animationFiles,
+            selectedAnimationPath = state.selectedAnimationPath,
+            animations = state.animations,
+            activeAnimationIndex = state.activeAnimationIndex,
+            onSelectAnimationFile = { viewModel.loadAnimationFile(it) },
+            onSelectAnimationIndex = { viewModel.selectAnimationIndex(it) },
+            onDismiss = { showAnimPicker = false }
+        )
+    }
+
+    if (showTexturePicker) {
+        TexturePickerDialog(
+            recommendedTextures = state.recommendedTextures,
+            allTextureFiles = state.textureFiles,
+            selectedTexturePath = state.selectedTexturePath,
+            provenanceDetail = state.textureProvenanceDetail,
+            onPickFromGallery = {
+                photoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            },
+            onSelectTexture = { viewModel.selectTexture(it) },
+            onClearTexture = { viewModel.clearSelectedTexture() },
+            onDismiss = { showTexturePicker = false }
+        )
+    }
+
+    if (state.showDiagnosticsSheet) {
+        ModelDiagnosticsDialog(
+            state = state,
+            onEditModelCode = { viewModel.openCurrentModelInCode() },
+            onDismiss = { viewModel.setDiagnosticsSheetVisible(false) }
+        )
+    }
+
+    if (showPasteModal) {
+        var pasted by remember { mutableStateOf(state.rawModelJson) }
+        AlertDialog(
+            onDismissRequest = { showPasteModal = false },
+            title = { Text("Paste Bedrock Geometry JSON") },
+            text = {
+                OutlinedTextField(
+                    value = pasted,
+                    onValueChange = { pasted = it },
+                    modifier = Modifier.fillMaxWidth().height(220.dp)
+                )
+            },
+            confirmButton = {
+                Button(onClick = { viewModel.parseRawJson(pasted); showPasteModal = false }) { Text("Render") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPasteModal = false }) { Text("Cancel") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun ViewportBox(
+    modifier: Modifier,
+    state: ModelsUiState,
+    renderer: BedrockModelGlRenderer,
+    glViewRef: GLSurfaceView?,
+    onSetGlView: (GLSurfaceView) -> Unit,
+    inertiaJob: Job?,
+    onSetInertiaJob: (Job?) -> Unit,
+    showMoreToolsMenu: Boolean,
+    onSetMoreToolsMenu: (Boolean) -> Unit,
+    viewModel: ModelsViewModel
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    Box(
+        modifier = modifier
+            .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(14.dp))
+            .pointerInput(state.bakedMesh) {
+                awaitEachGesture {
+                    val firstDown = awaitFirstDown(requireUnconsumed = false)
+                    inertiaJob?.cancel()
+                    val downPos = firstDown.position
+                    var maxDist = 0f
+                    var lastVelX = 0f
+                    var lastVelY = 0f
+
+                    do {
+                        val event = awaitPointerEvent()
+                        val pressed = event.changes.count { it.pressed }
+                        if (pressed == 0) break
+
+                        val centroid = event.calculateCentroid(useCurrent = true)
+                        val dx = centroid.x - downPos.x
+                        val dy = centroid.y - downPos.y
+                        val d = kotlin.math.sqrt(dx * dx + dy * dy)
+                        if (d > maxDist) maxDist = d
+
+                        val pan = event.calculatePan()
+                        val zoom = event.calculateZoom()
+
+                        if (pressed >= 2) {
+                            renderer.distance = (renderer.distance / zoom.coerceIn(0.6f, 1.5f))
+                                .coerceIn(renderer.minZoomDistance, renderer.maxZoomDistance)
+                            val yawRad = Math.toRadians(renderer.yawDeg.toDouble())
+                            val rightX = cos(yawRad).toFloat()
+                            val rightZ = -sin(yawRad).toFloat()
+                            val panScale = renderer.panSensitivity
+                            renderer.targetX -= rightX * pan.x * panScale
+                            renderer.targetZ -= rightZ * pan.x * panScale
+                            renderer.targetY += pan.y * panScale
+                            glViewRef?.requestRender()
+                            event.changes.forEach { it.consume() }
+                        } else if (pan.x != 0f || pan.y != 0f) {
+                            val dyaw = pan.x * 0.36f
+                            val dpitch = pan.y * 0.36f
+                            renderer.yawDeg += dyaw
+                            renderer.pitchDeg = (renderer.pitchDeg + dpitch).coerceIn(-86f, 86f)
+                            lastVelX = dyaw
+                            lastVelY = dpitch
+                            glViewRef?.requestRender()
+                            event.changes.forEach { it.consume() }
+                        }
+                    } while (true)
+
+                    if (maxDist < 12f) {
+                        val picked = renderer.pickBoneAtScreen(downPos.x, downPos.y)
+                        if (picked != null) viewModel.selectBone(picked)
+                    } else if (abs(lastVelX) > 0.25f || abs(lastVelY) > 0.25f) {
+                        renderer.velYaw = lastVelX.coerceIn(-8f, 8f)
+                        renderer.velPitch = lastVelY.coerceIn(-8f, 8f)
+                        onSetInertiaJob(
+                            scope.launch {
+                                while (isActive && renderer.stepCameraInertia()) {
+                                    glViewRef?.requestRender()
+                                    delay(16)
+                                }
+                            }
                         )
+                    }
+                }
+            }
+    ) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize().testTag("opengl_model_viewport"),
+            factory = { ctx ->
+                GLSurfaceView(ctx).apply {
+                    setEGLContextClientVersion(3)
+                    setEGLConfigChooser(8, 8, 8, 8, 16, 0)
+                    setRenderer(renderer)
+                    renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
+                    onSetGlView(this)
+                }
+            },
+            update = { onSetGlView(it) }
+        )
 
-                        if (state.isLoadingModel) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(Color.Black.copy(alpha = 0.45f)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                CircularProgressIndicator()
-                            }
+        if (state.isLoadingModel) {
+            Box(
+                modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.45f)),
+                contentAlignment = Alignment.Center
+            ) { CircularProgressIndicator() }
+        } else if (state.parseError == null && state.bakedMesh != null && state.bakedMesh.triangleIndexCount == 0) {
+            Surface(
+                color = Color.Black.copy(alpha = 0.72f),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.align(Alignment.Center).padding(16.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("0 triangles baked", color = Color.White, fontWeight = FontWeight.Bold)
+                    Text(
+                        state.diagnosticsNote.ifBlank { "No renderable cubes or poly_mesh faces found." },
+                        color = Color(0xFFD9F9EE),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Button(onClick = { viewModel.setDiagnosticsSheetVisible(true) }) {
+                        Text("Model Diagnostics")
+                    }
+                }
+            }
+        }
+
+        // Top-End Compact Viewport Toolbar (zero overlap with Bottom-Start Stats HUD)
+        Surface(
+            color = Color.Black.copy(alpha = 0.45f),
+            shape = RoundedCornerShape(22.dp),
+            modifier = Modifier.align(Alignment.TopEnd).padding(6.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { viewModel.triggerResetCamera() }, modifier = Modifier.size(38.dp)) {
+                    Icon(Icons.Default.CenterFocusStrong, "Frame model", tint = Color.White, modifier = Modifier.size(18.dp))
+                }
+                IconButton(onClick = { viewModel.toggleWireframeOverlay() }, modifier = Modifier.size(38.dp)) {
+                    Icon(
+                        Icons.Default.ViewInAr, "Wireframe overlay",
+                        tint = if (state.wireframeOverlay) MaterialTheme.colorScheme.primary else Color.White,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                IconButton(onClick = { viewModel.setDiagnosticsSheetVisible(true) }, modifier = Modifier.size(38.dp)) {
+                    Icon(Icons.Default.BugReport, "Model Diagnostics", tint = Color.White, modifier = Modifier.size(18.dp))
+                }
+                IconButton(onClick = { viewModel.toggleFullscreenViewport() }, modifier = Modifier.size(38.dp)) {
+                    Icon(
+                        if (state.isFullscreenViewport) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                        "Toggle fullscreen",
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Box {
+                    IconButton(onClick = { onSetMoreToolsMenu(true) }, modifier = Modifier.size(38.dp)) {
+                        Icon(Icons.Default.MoreVert, "More viewer tools", tint = Color.White, modifier = Modifier.size(18.dp))
+                    }
+                    DropdownMenu(expanded = showMoreToolsMenu, onDismissRequest = { onSetMoreToolsMenu(false) }) {
+                        DropdownMenuItem(
+                            text = { Text("Double-Sided") },
+                            trailingIcon = { Checkbox(checked = state.doubleSided, onCheckedChange = null) },
+                            onClick = { viewModel.toggleDoubleSided() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Alpha Cutout") },
+                            trailingIcon = { Checkbox(checked = state.alphaCutout, onCheckedChange = null) },
+                            onClick = { viewModel.toggleAlphaCutout() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Grid") },
+                            trailingIcon = { Checkbox(checked = state.showGrid, onCheckedChange = null) },
+                            onClick = { viewModel.toggleGrid() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Steve Scale Ref") },
+                            trailingIcon = { Checkbox(checked = state.showSteveRef, onCheckedChange = null) },
+                            onClick = { viewModel.toggleSteveRef() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("3D Bone Locators") },
+                            trailingIcon = { Checkbox(checked = state.showLocators, onCheckedChange = null) },
+                            onClick = { viewModel.toggleShowLocators() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Texture Mipmaps") },
+                            trailingIcon = { Checkbox(checked = state.useMipmaps, onCheckedChange = null) },
+                            onClick = { viewModel.toggleMipmaps() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Stats HUD") },
+                            trailingIcon = { Checkbox(checked = state.showStatsHud, onCheckedChange = null) },
+                            onClick = { viewModel.toggleStatsHud() }
+                        )
+                        ViewerBackgroundPreset.entries.forEach { bg ->
+                            DropdownMenuItem(
+                                text = { Text("BG: ${bg.label}") },
+                                leadingIcon = { Icon(Icons.Default.Palette, null, modifier = Modifier.size(16.dp)) },
+                                onClick = { viewModel.setBackgroundPreset(bg); onSetMoreToolsMenu(false) }
+                            )
                         }
-
-                        // Live Stats HUD
-                        if (state.showStatsHud && state.bakedMesh != null) {
-                            val st = state.stats
-                            Surface(
-                                color = Color.Black.copy(alpha = 0.58f),
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier
-                                    .align(Alignment.TopStart)
-                                    .padding(8.dp)
-                            ) {
-                                val texLabel = if (st.textureWidth > 0) "${st.textureWidth}x${st.textureHeight}" else "NoTex"
-                                Text(
-                                    text = "${st.fps}fps • ${st.cubeCount}c • ${st.vertexCount}v • ${st.drawCalls}dc • $texLabel • ${String.format("%.1f", st.nativeGpuMb)}MB • ${st.parseBakeMs}ms",
-                                    color = Color(0xFFD9F9EE),
-                                    fontFamily = JetBrainsMonoFontFamily,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                )
-                            }
-                        }
-
-                        // Viewport Quick Toolbar
-                        Row(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(0.dp)
-                        ) {
-                            IconButton(onClick = { viewModel.triggerResetCamera() }) {
-                                Icon(Icons.Default.CenterFocusStrong, "Reset camera")
-                            }
-                            IconButton(onClick = { viewModel.toggleWireframeOverlay() }) {
-                                Icon(Icons.Default.ViewInAr, "Toggle wireframe overlay")
-                            }
-                            IconButton(onClick = { viewModel.toggleDoubleSided() }) {
-                                Icon(Icons.Default.Flip, "Toggle double-sided faces")
-                            }
-                            IconButton(onClick = { viewModel.toggleGrid() }) {
-                                Icon(Icons.Default.GridOn, "Toggle grid")
-                            }
-                            IconButton(onClick = { viewModel.toggleSteveRef() }) {
-                                Icon(Icons.Default.Person, "Toggle Steve scale reference")
-                            }
-                            IconButton(onClick = { viewModel.toggleStatsHud() }) {
-                                Icon(Icons.Default.Analytics, "Toggle stats HUD")
-                            }
-                            IconButton(onClick = {
+                        DropdownMenuItem(
+                            text = { Text("Screenshot PNG") },
+                            leadingIcon = { Icon(Icons.Default.CameraAlt, null, modifier = Modifier.size(16.dp)) },
+                            onClick = {
+                                onSetMoreToolsMenu(false)
                                 renderer.pendingScreenshotCallback = { bmp ->
                                     viewModel.saveScreenshotBitmap(bmp) { file ->
                                         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
@@ -522,10 +841,13 @@ fun ModelsScreen(
                                     }
                                 }
                                 glViewRef?.requestRender()
-                            }) {
-                                Icon(Icons.Default.CameraAlt, "Capture screenshot")
                             }
-                            IconButton(onClick = {
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Turntable GIF") },
+                            leadingIcon = { Icon(Icons.Default.Gif, null, modifier = Modifier.size(16.dp)) },
+                            onClick = {
+                                onSetMoreToolsMenu(false)
                                 scope.launch {
                                     val frames = mutableListOf<Bitmap>()
                                     val origYaw = renderer.yawDeg
@@ -550,221 +872,247 @@ fun ModelsScreen(
                                         }
                                     }
                                 }
-                            }) {
-                                Icon(Icons.Default.Gif, "Export turntable GIF")
                             }
-                        }
+                        )
                     }
+                }
+            }
+        }
 
-                    // Display Modes & Background Presets
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        ViewerDisplayMode.entries.forEach { mode ->
-                            FilterChip(
-                                selected = state.displayMode == mode,
-                                onClick = { viewModel.setDisplayMode(mode) },
-                                label = { Text(mode.label) }
-                            )
-                        }
-                        ViewerBackgroundPreset.entries.forEach { bg ->
-                            FilterChip(
-                                selected = state.backgroundPreset == bg,
-                                onClick = { viewModel.setBackgroundPreset(bg) },
-                                label = { Text("BG: ${bg.label}") }
-                            )
-                        }
+        // Bottom-Start Stats HUD (strictly separated from Top-End toolbar -> zero overlap)
+        if (state.showStatsHud && state.bakedMesh != null) {
+            val st = state.stats
+            Surface(
+                color = Color.Black.copy(alpha = 0.62f),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(8.dp)
+            ) {
+                val texLabel = if (st.textureWidth > 0) "${st.textureWidth}x${st.textureHeight}" else "NoTex"
+                val primSummary = if (st.polyCount > 0) "${st.cubeCount}c/${st.polyCount}p" else "${st.cubeCount}c"
+                Text(
+                    text = "${st.fps}fps • $primSummary • ${st.triangleCount}tri • $texLabel • ${st.parseBakeMs}ms",
+                    color = Color(0xFFD9F9EE),
+                    fontFamily = JetBrainsMonoFontFamily,
+                    style = MaterialTheme.typography.labelSmall,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ControlsAndInspectorColumn(
+    modifier: Modifier,
+    state: ModelsUiState,
+    viewModel: ModelsViewModel,
+    showDisplayMenu: Boolean,
+    onSetDisplayMenu: (Boolean) -> Unit,
+    onOpenTexturePicker: () -> Unit,
+    onOpenAnimPicker: () -> Unit,
+    boneTreeExpanded: Boolean,
+    onToggleBoneTree: () -> Unit
+) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        // Consolidated 1-row Display Mode + Texture Provenance + Add Bone/Cube
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box {
+                OutlinedButton(onClick = { onSetDisplayMenu(true) }) {
+                    Text(state.displayMode.label)
+                    Icon(Icons.Default.KeyboardArrowDown, null, modifier = Modifier.size(16.dp))
+                }
+                DropdownMenu(expanded = showDisplayMenu, onDismissRequest = { onSetDisplayMenu(false) }) {
+                    ViewerDisplayMode.entries.forEach { mode ->
+                        DropdownMenuItem(
+                            text = { Text(mode.label) },
+                            onClick = { viewModel.setDisplayMode(mode); onSetDisplayMenu(false) }
+                        )
                     }
+                }
+            }
 
-                    // Texture Picker (client_entity layers + Photo Picker + RP textures) & Bone/Cube Tools
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedButton(onClick = { viewModel.addBoneToGeometry("") }) {
-                            Icon(Icons.Default.Add, null, modifier = Modifier.size(16.dp))
-                            Text("Bone")
-                        }
-                        OutlinedButton(onClick = { viewModel.addCubeToSelectedBone() }) {
-                            Icon(Icons.Default.Add, null, modifier = Modifier.size(16.dp))
-                            Text("Cube")
-                        }
-                        OutlinedButton(onClick = {
-                            photoPickerLauncher.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                            )
-                        }) {
-                            Icon(Icons.Default.ImageSearch, null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.size(4.dp))
-                            Text("Pick Texture")
-                        }
-                        if (state.selectedTexturePath != null || state.customTextureUriString != null) {
-                            FilterChip(
-                                selected = false,
-                                onClick = { viewModel.clearSelectedTexture() },
-                                label = { Text("No Tex") }
-                            )
-                        }
-                        state.recommendedTextures.forEach { rec ->
-                            FilterChip(
-                                selected = state.selectedTexturePath == rec.relativePath,
-                                onClick = { viewModel.selectTexture(rec.relativePath) },
-                                label = { Text("${rec.layerName}: ${rec.relativePath.substringAfterLast('/')}") }
-                            )
-                        }
-                        val recPaths = state.recommendedTextures.map { it.relativePath }.toSet()
-                        state.textureFiles.filterNot { recPaths.contains(it) }.forEach { tex ->
-                            FilterChip(
-                                selected = state.selectedTexturePath == tex,
-                                onClick = { viewModel.selectTexture(tex) },
-                                label = { Text("Tex: ${tex.substringAfterLast('/')}") }
-                            )
-                        }
-                        state.animationFiles.forEach { animPath ->
-                            FilterChip(
-                                selected = state.selectedAnimationPath == animPath,
-                                onClick = { viewModel.loadAnimationFile(animPath) },
-                                label = { Text("Anim: ${animPath.substringAfterLast('/')}") }
-                            )
-                        }
+            FilterChip(
+                selected = state.textureProvenance != TextureProvenance.NONE,
+                onClick = onOpenTexturePicker,
+                leadingIcon = { Icon(Icons.Default.ImageSearch, null, modifier = Modifier.size(16.dp)) },
+                label = {
+                    Text(
+                        text = state.textureProvenanceDetail,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            )
+
+            OutlinedButton(onClick = { viewModel.addBoneToGeometry("") }) {
+                Icon(Icons.Default.Add, null, modifier = Modifier.size(15.dp))
+                Text("Bone")
+            }
+            OutlinedButton(onClick = { viewModel.addCubeToSelectedBone() }) {
+                Icon(Icons.Default.Add, null, modifier = Modifier.size(15.dp))
+                Text("Cube")
+            }
+        }
+
+        // Animation Picker + Playback Bar (hidden when 0 animations exist in project)
+        if (state.animations.isNotEmpty() || state.animationFiles.isNotEmpty()) {
+            val anim = if (state.activeAnimationIndex >= 0) {
+                state.animations.getOrNull(state.activeAnimationIndex)
+            } else null
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                OutlinedButton(onClick = onOpenAnimPicker) {
+                    Text(
+                        text = anim?.name?.substringAfterLast('.') ?: "None (Bind Pose)",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Icon(Icons.Default.KeyboardArrowDown, null, modifier = Modifier.size(16.dp))
+                }
+                IconButton(
+                    onClick = { viewModel.togglePlayAnimation() },
+                    enabled = state.animations.isNotEmpty()
+                ) {
+                    Icon(if (state.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, "Play/Pause animation")
+                }
+                Slider(
+                    value = state.animTimeSec,
+                    onValueChange = { viewModel.setAnimTime(it) },
+                    valueRange = 0f..(anim?.lengthSeconds?.coerceAtLeast(0.5f) ?: 2f),
+                    enabled = anim != null,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "${String.format("%.1f", state.animSpeed)}x",
+                    style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier.clickable {
+                        val next = if (state.animSpeed >= 2f) 0.5f else state.animSpeed + 0.5f
+                        viewModel.setAnimSpeed(next)
                     }
+                )
+                IconButton(onClick = { viewModel.toggleAnimLoop() }) {
+                    Icon(
+                        Icons.Default.Repeat,
+                        "Toggle loop",
+                        tint = if (state.animLoop) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
 
-                    // Animations Selector + Playback Bar
-                    if (state.animations.isNotEmpty()) {
-                        if (state.animations.size > 1) {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                itemsIndexed(state.animations) { idx, anim ->
-                                    FilterChip(
-                                        selected = state.activeAnimationIndex == idx,
-                                        onClick = { viewModel.selectAnimationIndex(idx) },
-                                        label = { Text(anim.name.substringAfterLast('.')) }
-                                    )
-                                }
-                            }
-                        }
-                        val anim = state.animations.getOrNull(state.activeAnimationIndex)
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            IconButton(onClick = { viewModel.togglePlayAnimation() }) {
-                                Icon(if (state.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, "Play/Pause animation")
-                            }
-                            Slider(
-                                value = state.animTimeSec,
-                                onValueChange = { viewModel.setAnimTime(it) },
-                                valueRange = 0f..(anim?.lengthSeconds?.coerceAtLeast(0.5f) ?: 2f),
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text("${String.format("%.1f", state.animSpeed)}x", modifier = Modifier.clickable {
-                                val next = if (state.animSpeed >= 2f) 0.5f else state.animSpeed + 0.5f
-                                viewModel.setAnimSpeed(next)
-                            })
-                            IconButton(onClick = { viewModel.toggleAnimLoop() }) {
-                                Icon(
-                                    Icons.Default.Repeat,
-                                    "Toggle animation loop",
-                                    tint = if (state.animLoop) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
+        // Collapsible Bone Tree + Transform Inspector
+        val mesh = state.bakedMesh
+        val geo = state.geometry
+        if (mesh != null) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggleBoneTree)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Bones (${mesh.boneCount}) • ${mesh.cubeCount}c • ${mesh.polyCount}p • UV ${mesh.textureWidth}×${mesh.textureHeight}",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    Icon(
+                        if (boneTreeExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = if (boneTreeExpanded) "Collapse bones" else "Expand bones"
+                    )
+                }
+            }
 
-                    // Bone Tree (backed by BakedModelMesh.bones so even 25k-cube models list all bones smoothly)
-                    val mesh = state.bakedMesh
-                    val geo = state.geometry
-                    if (mesh != null) {
-                        LazyColumn(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+            if (boneTreeExpanded) {
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    itemsIndexed(mesh.bones) { bIdx, boneMeta ->
+                        val isSel = bIdx == state.selectedBoneIndex
+                        val isHidden = boneMeta.neverRender ||
+                            state.hiddenBoneIndices.contains(bIdx) ||
+                            (state.soloBoneIndex != null && state.soloBoneIndex != bIdx)
+                        val isSolo = state.soloBoneIndex == bIdx
+
+                        Card(
+                            modifier = Modifier.fillMaxWidth().clickable { viewModel.selectBone(bIdx) }
                         ) {
-                            item {
-                                Text(
-                                    "Bones (${mesh.boneCount}) • ${mesh.cubeCount} cubes • UV ${mesh.textureWidth}x${mesh.textureHeight}",
-                                    style = MaterialTheme.typography.titleSmall
-                                )
-                            }
-                            itemsIndexed(mesh.bones) { bIdx, boneMeta ->
-                                val isSel = bIdx == state.selectedBoneIndex
-                                val isHidden = boneMeta.neverRender ||
-                                    state.hiddenBoneIndices.contains(bIdx) ||
-                                    (state.soloBoneIndex != null && state.soloBoneIndex != bIdx)
-                                val isSolo = state.soloBoneIndex == bIdx
-
-                                Card(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { viewModel.selectBone(bIdx) }
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = "${boneMeta.name} (${boneMeta.cubeCount} cubes)",
-                                                    fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
-                                                    color = if (isSel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                                                )
-                                                if (boneMeta.parentName != null) {
-                                                    Text(
-                                                        text = "parent: ${boneMeta.parentName}",
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                    )
-                                                }
-                                            }
-                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                IconButton(onClick = { viewModel.toggleBoneVisibility(bIdx) }) {
-                                                    Icon(
-                                                        if (isHidden) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                                        contentDescription = "Toggle bone visibility"
-                                                    )
-                                                }
-                                                IconButton(onClick = { viewModel.toggleSoloBone(bIdx) }) {
-                                                    Icon(
-                                                        Icons.Default.FilterCenterFocus,
-                                                        contentDescription = "Solo bone",
-                                                        tint = if (isSolo) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                                                    )
-                                                }
-                                                TextButton(onClick = { viewModel.jumpToBoneJson(boneMeta.jsonLine) }) {
-                                                    Icon(Icons.Default.Code, null, modifier = Modifier.size(16.dp))
-                                                    Text("L${boneMeta.jsonLine}")
-                                                }
-                                            }
-                                        }
-
-                                        val uiBone = geo?.bones?.getOrNull(bIdx)
-                                        if (isSel && uiBone != null && uiBone.cubes.isNotEmpty()) {
-                                            val cube = uiBone.cubes.first()
-                                            var pivY by remember(boneMeta.name) { mutableFloatStateOf(uiBone.pivot.getOrElse(1) { 0f }) }
-                                            var origY by remember(boneMeta.name) { mutableFloatStateOf(cube.origin.getOrElse(1) { 0f }) }
-                                            var sizeX by remember(boneMeta.name) { mutableFloatStateOf(cube.size.getOrElse(0) { 4f }) }
-
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "${boneMeta.name} (${boneMeta.cubeCount}c / ${boneMeta.polyCount}p)",
+                                            fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (isSel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                        )
+                                        if (boneMeta.parentName != null) {
                                             Text(
-                                                "Pivot Y: ${pivY.toInt()} | Origin Y: ${origY.toInt()} | Width: ${sizeX.toInt()}",
-                                                style = MaterialTheme.typography.bodySmall
+                                                text = "parent: ${boneMeta.parentName}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
-                                            Slider(value = pivY, onValueChange = { pivY = it }, valueRange = -16f..48f)
-                                            Slider(value = origY, onValueChange = { origY = it }, valueRange = -16f..48f)
-                                            Slider(value = sizeX, onValueChange = { sizeX = it }, valueRange = 1f..32f)
-                                            Button(onClick = {
-                                                val newPiv = listOf(uiBone.pivot.getOrElse(0) { 0f }, pivY, uiBone.pivot.getOrElse(2) { 0f })
-                                                val newOrig = listOf(cube.origin.getOrElse(0) { 0f }, origY, cube.origin.getOrElse(2) { 0f })
-                                                val newSize = listOf(sizeX, cube.size.getOrElse(1) { 4f }, cube.size.getOrElse(2) { 4f })
-                                                viewModel.updateSelectedCubeTransform(newPiv, newOrig, newSize)
-                                            }) {
-                                                Text("Write Changes to JSON")
-                                            }
                                         }
                                     }
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        IconButton(onClick = { viewModel.toggleBoneVisibility(bIdx) }) {
+                                            Icon(
+                                                if (isHidden) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                                contentDescription = "Toggle bone visibility"
+                                            )
+                                        }
+                                        IconButton(onClick = { viewModel.toggleSoloBone(bIdx) }) {
+                                            Icon(
+                                                Icons.Default.FilterCenterFocus,
+                                                contentDescription = "Solo bone",
+                                                tint = if (isSolo) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        TextButton(onClick = { viewModel.jumpToBoneJson(boneMeta.jsonLine) }) {
+                                            Icon(Icons.Default.Code, null, modifier = Modifier.size(16.dp))
+                                            Text("L${boneMeta.jsonLine}")
+                                        }
+                                    }
+                                }
+
+                                val uiBone = geo?.bones?.getOrNull(bIdx)
+                                if (isSel && uiBone != null && uiBone.cubes.isNotEmpty()) {
+                                    val cube = uiBone.cubes.first()
+                                    var pivY by remember(boneMeta.name) { mutableFloatStateOf(uiBone.pivot.getOrElse(1) { 0f }) }
+                                    var origY by remember(boneMeta.name) { mutableFloatStateOf(cube.origin.getOrElse(1) { 0f }) }
+                                    var sizeX by remember(boneMeta.name) { mutableFloatStateOf(cube.size.getOrElse(0) { 4f }) }
+
+                                    Text(
+                                        "Pivot Y: ${pivY.toInt()} | Origin Y: ${origY.toInt()} | Width: ${sizeX.toInt()}",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                    Slider(value = pivY, onValueChange = { pivY = it }, valueRange = -16f..48f)
+                                    Slider(value = origY, onValueChange = { origY = it }, valueRange = -16f..48f)
+                                    Slider(value = sizeX, onValueChange = { sizeX = it }, valueRange = 1f..32f)
+                                    Button(onClick = {
+                                        val newPiv = listOf(uiBone.pivot.getOrElse(0) { 0f }, pivY, uiBone.pivot.getOrElse(2) { 0f })
+                                        val newOrig = listOf(cube.origin.getOrElse(0) { 0f }, origY, cube.origin.getOrElse(2) { 0f })
+                                        val newSize = listOf(sizeX, cube.size.getOrElse(1) { 4f }, cube.size.getOrElse(2) { 4f })
+                                        viewModel.updateSelectedCubeTransform(newPiv, newOrig, newSize)
+                                    }) { Text("Write Changes to JSON") }
                                 }
                             }
                         }
@@ -772,26 +1120,5 @@ fun ModelsScreen(
                 }
             }
         }
-    }
-
-    if (showPasteModal) {
-        var pasted by remember { mutableStateOf(state.rawModelJson) }
-        AlertDialog(
-            onDismissRequest = { showPasteModal = false },
-            title = { Text("Paste Bedrock Geometry JSON") },
-            text = {
-                OutlinedTextField(
-                    value = pasted,
-                    onValueChange = { pasted = it },
-                    modifier = Modifier.fillMaxWidth().height(220.dp)
-                )
-            },
-            confirmButton = {
-                Button(onClick = { viewModel.parseRawJson(pasted); showPasteModal = false }) { Text("Render") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showPasteModal = false }) { Text("Cancel") }
-            }
-        )
     }
 }

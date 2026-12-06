@@ -12,13 +12,19 @@ import com.example.core.model.ModelAnimation
 import com.example.core.model.ModelGeometry
 import com.example.data.workspace.ProjectTemplates
 import com.example.data.workspace.ProjectWorkspaceManager
+import com.example.feature.graph.DependencyGraph
+import com.example.feature.graph.DependencyGraphEngine
 import com.example.feature.viewer.AnimatedGifEncoder
 import com.example.feature.viewer.BakedModelMesh
 import com.example.feature.viewer.BedrockModelParser
 import com.example.feature.viewer.DecodedTexturePayload
+import com.example.feature.viewer.EntityMissingLink
+import com.example.feature.viewer.EntityPreviewCatalog
+import com.example.feature.viewer.EntityPreviewEngine
 import com.example.feature.viewer.ViewerBackgroundPreset
 import com.example.feature.viewer.ViewerDisplayMode
 import com.example.feature.viewer.ViewerStatsSnapshot
+import com.example.ui.MolangFinderRequest
 import com.example.ui.StudioSharedState
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -44,14 +50,41 @@ import java.io.FileInputStream
 import javax.inject.Inject
 import kotlin.math.max
 
+enum class ModelsSubMode(val label: String) {
+    VIEWER("Viewer"),
+    ENTITY("Entity"),
+    MOLANG("Molang"),
+    GRAPH("Graph")
+}
+
 data class ResolvedEntityTexture(
     val layerName: String,
-    val relativePath: String
+    val relativePath: String,
+    val sourceLabel: String = "client_entity"
 )
 
+data class ModelFileSummary(
+    val relativePath: String,
+    val folderLabel: String,
+    val cubeCount: Int = 0,
+    val polyCount: Int = 0,
+    val locatorCount: Int = 0,
+    val isEmptyGeometry: Boolean = false
+)
+
+enum class TextureProvenance(val label: String) {
+    NONE("No texture matched"),
+    MANUAL("Manual pick"),
+    CLIENT_ENTITY("client_entity"),
+    RENDER_CONTROLLER("render_controller"),
+    STEM("Filename match")
+}
+
 data class ModelsUiState(
+    val subMode: ModelsSubMode = ModelsSubMode.VIEWER,
     val activeProject: AddonProject? = null,
     val modelFiles: List<String> = emptyList(),
+    val modelSummaries: Map<String, ModelFileSummary> = emptyMap(),
     val textureFiles: List<String> = emptyList(),
     val recommendedTextures: List<ResolvedEntityTexture> = emptyList(),
     val animationFiles: List<String> = emptyList(),
@@ -59,6 +92,8 @@ data class ModelsUiState(
     val selectedTexturePath: String? = null,
     val customTextureUriString: String? = null,
     val selectedTextureDataUrl: String? = null,
+    val textureProvenance: TextureProvenance = TextureProvenance.NONE,
+    val textureProvenanceDetail: String = "No texture matched",
     val selectedAnimationPath: String? = null,
     val rawAnimationJson: String? = null,
     val rawModelJson: String = ProjectTemplates.sampleEntityGeoJson(),
@@ -68,6 +103,9 @@ data class ModelsUiState(
     val availableGeometries: List<String> = emptyList(),
     val selectedGeometryId: String? = null,
     val totalCubesInSource: Int = 0,
+    val totalPolysInSource: Int = 0,
+    val locatorsCount: Int = 0,
+    val diagnosticsNote: String = "",
     val recommendSimplified: Boolean = false,
     val simplifiedView: Boolean = false,
     val warnings: List<String> = emptyList(),
@@ -85,25 +123,37 @@ data class ModelsUiState(
     val wireframeOverlay: Boolean = false,
     val showGrid: Boolean = true,
     val showSteveRef: Boolean = false,
+    val showLocators: Boolean = true,
+    val useMipmaps: Boolean = false,
     val showStatsHud: Boolean = true,
+    val dismissedLocatorPill: Boolean = false,
+    val isFullscreenViewport: Boolean = false,
+    val showDiagnosticsSheet: Boolean = false,
     val stats: ViewerStatsSnapshot = ViewerStatsSnapshot(),
     val cameraResetToken: Int = 0,
     val animations: List<ModelAnimation> = emptyList(),
-    val activeAnimationIndex: Int = 0,
+    val activeAnimationIndex: Int = -1, // -1 = None (Bind Pose)
     val animTimeSec: Float = 0f,
     val animSpeed: Float = 1f,
     val animLoop: Boolean = true,
     val isPlaying: Boolean = false,
     val useBlockbenchMode: Boolean = false,
     val hasUnsavedBlockbenchEdits: Boolean = false,
+    val pendingMolangRequest: MolangFinderRequest? = null,
+    val entityCatalog: EntityPreviewCatalog = EntityPreviewCatalog(),
+    val selectedEntityId: String? = null,
+    val dependencyGraph: DependencyGraph? = null,
+    val isLoadingGraph: Boolean = false,
     val statusMessage: String? = null
 )
 
 @HiltViewModel
 class ModelsViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
-    private val workspaceManager: ProjectWorkspaceManager,
+    val workspaceManager: ProjectWorkspaceManager,
     private val modelParser: BedrockModelParser,
+    val entityPreviewEngine: EntityPreviewEngine,
+    val dependencyGraphEngine: DependencyGraphEngine,
     private val sharedState: StudioSharedState,
     private val json: Json
 ) : ViewModel() {
@@ -111,60 +161,266 @@ class ModelsViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(ModelsUiState())
     val uiState: StateFlow<ModelsUiState> = _uiState.asStateFlow()
 
+    val sharedMolangVars: MutableMap<String, Float> = java.util.Collections.synchronizedMap(LinkedHashMap())
+
     private var playbackJob: Job? = null
     private var modelLoadJob: Job? = null
+    private var scanJob: Job? = null
+    private var entityLoadJob: Job? = null
+    private var graphLoadJob: Job? = null
     private val prettyJson = Json { prettyPrint = true }
 
     // Parsed RP entity definitions: geometryId -> list of ResolvedEntityTexture
     private var entityGeometryTextures: Map<String, List<ResolvedEntityTexture>> = emptyMap()
+    private val rememberedManualTextures = mutableMapOf<String, String>()
+    private val rememberedAnimations = mutableMapOf<String, Pair<String?, Int>>()
 
     init {
         parseRawJson(_uiState.value.rawModelJson)
 
         viewModelScope.launch {
             sharedState.activeProjectFlow.collect { proj ->
-                _uiState.update { it.copy(activeProject = proj) }
-                if (proj != null) scanProjectModelAssets(proj)
+                val changed = proj?.id != _uiState.value.activeProject?.id
+                _uiState.update {
+                    if (changed) {
+                        it.copy(
+                            activeProject = proj,
+                            selectedModelPath = null,
+                            selectedTexturePath = null,
+                            selectedAnimationPath = null,
+                            animations = emptyList(),
+                            activeAnimationIndex = -1,
+                            isPlaying = false,
+                            modelFiles = emptyList(),
+                            modelSummaries = emptyMap(),
+                            textureFiles = emptyList(),
+                            animationFiles = emptyList(),
+                            entityCatalog = EntityPreviewCatalog(),
+                            selectedEntityId = null,
+                            dependencyGraph = null
+                        )
+                    } else it.copy(activeProject = proj)
+                }
+                if (proj != null) {
+                    scanProjectModelAssets(proj)
+                    loadEntityCatalog(proj)
+                    if (_uiState.value.subMode == ModelsSubMode.GRAPH) {
+                        loadDependencyGraph(proj)
+                    }
+                }
             }
         }
 
         viewModelScope.launch {
             sharedState.openModelEvents.collect { req ->
+                _uiState.update { it.copy(subMode = ModelsSubMode.VIEWER, useBlockbenchMode = false) }
                 loadModelFile(req.relativePath)
+            }
+        }
+
+        viewModelScope.launch {
+            sharedState.modelsSubModeEvents.collect { modeStr ->
+                val mode = runCatching { ModelsSubMode.valueOf(modeStr) }.getOrNull() ?: ModelsSubMode.VIEWER
+                setSubMode(mode)
+            }
+        }
+
+        viewModelScope.launch {
+            sharedState.openMolangEvents.collect { req ->
+                _uiState.update {
+                    it.copy(
+                        subMode = ModelsSubMode.MOLANG,
+                        useBlockbenchMode = false,
+                        pendingMolangRequest = req
+                    )
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            sharedState.projectDeletedEvents.collect { deletedId ->
+                if (_uiState.value.activeProject?.id == deletedId) {
+                    playbackJob?.cancel()
+                    modelLoadJob?.cancel()
+                    scanJob?.cancel()
+                    entityLoadJob?.cancel()
+                    graphLoadJob?.cancel()
+                    sharedMolangVars.clear()
+                    _uiState.update {
+                        ModelsUiState(
+                            subMode = it.subMode,
+                            rawModelJson = ProjectTemplates.sampleEntityGeoJson()
+                        )
+                    }
+                    parseRawJson(ProjectTemplates.sampleEntityGeoJson())
+                }
             }
         }
     }
 
-    fun scanProjectModelAssets(project: AddonProject) {
-        viewModelScope.launch(Dispatchers.IO) {
-            val allFiles = workspaceManager.listFiles(project).filter { !it.isDirectory }
-            val models = allFiles.map { it.relativePath }.filter {
-                it.endsWith(".geo.json", true) || it.endsWith(".bbmodel", true)
+    fun setSubMode(mode: ModelsSubMode) {
+        _uiState.update { it.copy(subMode = mode, useBlockbenchMode = false) }
+        val proj = _uiState.value.activeProject ?: return
+        when (mode) {
+            ModelsSubMode.ENTITY -> if (_uiState.value.entityCatalog.entities.isEmpty()) loadEntityCatalog(proj)
+            ModelsSubMode.GRAPH -> loadDependencyGraph(proj)
+            else -> Unit
+        }
+    }
+
+    fun consumePendingMolangRequest() {
+        _uiState.update { it.copy(pendingMolangRequest = null) }
+    }
+
+    fun loadEntityCatalog(project: AddonProject) {
+        entityLoadJob?.cancel()
+        entityLoadJob = viewModelScope.launch {
+            val catalog = entityPreviewEngine.loadCatalog(project)
+            _uiState.update { st ->
+                val keepSel = st.selectedEntityId?.takeIf { id -> catalog.entities.any { it.identifier == id } }
+                st.copy(
+                    entityCatalog = catalog,
+                    selectedEntityId = keepSel ?: catalog.entities.firstOrNull()?.identifier
+                )
             }
-            val textures = allFiles.map { it.relativePath }.filter {
+        }
+    }
+
+    fun selectEntityPreview(identifier: String) {
+        _uiState.update { it.copy(selectedEntityId = identifier) }
+    }
+
+    fun loadEntityGeometryAndTexture(
+        geoFile: String?,
+        geoId: String?,
+        texFile: String?,
+        animId: String?
+    ) {
+        val st = _uiState.value
+        val needsModelReload = geoFile != null && (geoFile != st.selectedModelPath || geoId != st.selectedGeometryId)
+        if (needsModelReload) {
+            loadModelFile(geoFile!!, targetGeometryId = geoId, skipAutoTexture = texFile != null)
+        }
+        if (texFile != null && texFile != st.selectedTexturePath) {
+            selectTextureInternal(texFile, TextureProvenance.RENDER_CONTROLLER, "Entity RC: ${texFile.substringAfterLast('/')}")
+        }
+        if (animId != null) {
+            val pair = st.entityCatalog.animationsById[animId]
+            if (pair != null && pair.first != st.selectedAnimationPath) {
+                loadAnimationFile(pair.first, autoSelectFirst = false)
+            }
+        }
+    }
+
+    fun fixMissingEntityLink(link: EntityMissingLink) {
+        val proj = _uiState.value.activeProject ?: return
+        if (link.stubContent.isBlank()) return
+        viewModelScope.launch {
+            workspaceManager.writeText(proj, link.suggestedPath, link.stubContent)
+            dependencyGraphEngine.invalidate(proj.id)
+            _uiState.update { it.copy(statusMessage = "Created stub: ${link.suggestedPath}") }
+            scanProjectModelAssets(proj)
+            loadEntityCatalog(proj)
+        }
+    }
+
+    fun loadDependencyGraph(project: AddonProject, forceRebuild: Boolean = false) {
+        graphLoadJob?.cancel()
+        graphLoadJob = viewModelScope.launch {
+            if (forceRebuild) dependencyGraphEngine.invalidate(project.id)
+            _uiState.update { it.copy(isLoadingGraph = true) }
+            val graph = dependencyGraphEngine.buildOrGetGraph(project)
+            _uiState.update { it.copy(dependencyGraph = graph, isLoadingGraph = false) }
+        }
+    }
+
+    fun openFileInCode(relativePath: String, line: Int = 1) {
+        val proj = _uiState.value.activeProject ?: return
+        sharedState.openFileInEditor(proj.id, relativePath, line)
+    }
+
+    fun openPreviewModelFromGraph(relativePath: String) {
+        _uiState.update { it.copy(subMode = ModelsSubMode.VIEWER, useBlockbenchMode = false) }
+        loadModelFile(relativePath)
+    }
+
+    fun askAiAboutMolang(prompt: String) {
+        val proj = _uiState.value.activeProject ?: return
+        sharedState.triggerAiFix(proj.id, prompt)
+    }
+
+    fun scanProjectModelAssets(project: AddonProject) {
+        scanJob?.cancel()
+        scanJob = viewModelScope.launch(Dispatchers.IO) {
+            val allFiles = workspaceManager.listFiles(project).filter { !it.isDirectory }
+            val allPaths = allFiles.map { it.relativePath }
+            val models = allPaths.filter { p ->
+                val low = p.lowercase()
+                low.endsWith(".geo.json") ||
+                    low.endsWith(".bbmodel") ||
+                    low.endsWith(".geo.zip") ||
+                    (low.endsWith(".zip") && low.contains("/models/"))
+            }
+            val textures = allPaths.filter {
                 it.endsWith(".png", true) && (it.contains("textures") || it.contains(project.rpDirName))
             }
-            val anims = allFiles.map { it.relativePath }.filter {
+            val anims = allPaths.filter {
                 it.endsWith(".animation.json", true) || it.contains("/animations/")
             }
-            entityGeometryTextures = parseClientEntityMappings(project, allFiles.map { it.relativePath }, textures)
+            entityGeometryTextures = parseClientEntityMappings(project, allPaths, textures)
+
+            val summaries = LinkedHashMap<String, ModelFileSummary>(models.size)
+            for (rel in models) {
+                summaries[rel] = buildQuickModelSummary(project, rel)
+            }
 
             _uiState.update {
                 it.copy(
                     modelFiles = models,
+                    modelSummaries = summaries,
                     textureFiles = textures,
                     animationFiles = anims
                 )
             }
-            if (_uiState.value.selectedModelPath == null && models.isNotEmpty()) {
-                loadModelFile(models.first())
+            val currentModel = _uiState.value.selectedModelPath
+            if (currentModel == null || currentModel !in models) {
+                if (models.isNotEmpty()) {
+                    loadModelFile(models.first())
+                } else {
+                    autoResolveTextureForCurrentModel()
+                }
             } else {
                 autoResolveTextureForCurrentModel()
             }
             if (_uiState.value.selectedAnimationPath == null && anims.isNotEmpty()) {
-                loadAnimationFile(anims.first())
+                loadAnimationFile(anims.first(), autoSelectFirst = false)
             }
         }
+    }
+
+    private fun buildQuickModelSummary(project: AddonProject, relativePath: String): ModelFileSummary {
+        val folder = relativePath.substringBeforeLast('/', "")
+        val f = workspaceManager.resolveSafe(project, relativePath)
+        if (!f.exists() || f.length() > 6L * 1024 * 1024) {
+            return ModelFileSummary(relativePath, folder)
+        }
+        return runCatching {
+            val text = if (relativePath.endsWith(".zip", true)) "" else f.readText()
+            if (text.isBlank()) {
+                ModelFileSummary(relativePath, folder)
+            } else {
+                val cubeMatches = Regex("\"origin\"\\s*:").findAll(text).count()
+                val polyMatches = Regex("\"poly_mesh\"\\s*:").findAll(text).count()
+                val isEmpty = cubeMatches == 0 && polyMatches == 0 && !text.contains("\"elements\"")
+                ModelFileSummary(
+                    relativePath = relativePath,
+                    folderLabel = folder,
+                    cubeCount = cubeMatches,
+                    polyCount = polyMatches,
+                    isEmptyGeometry = isEmpty
+                )
+            }
+        }.getOrElse { ModelFileSummary(relativePath, folder) }
     }
 
     private fun parseClientEntityMappings(
@@ -174,14 +430,20 @@ class ModelsViewModel @Inject constructor(
     ): Map<String, List<ResolvedEntityTexture>> {
         val out = LinkedHashMap<String, MutableList<ResolvedEntityTexture>>()
         val entityJsonFiles = allPaths.filter {
-            it.contains("${project.rpDirName}/entity/", ignoreCase = true) && it.endsWith(".json", ignoreCase = true)
+            (it.contains("${project.rpDirName}/entity/", ignoreCase = true) ||
+                it.contains("${project.rpDirName}/attachables/", ignoreCase = true)) &&
+                it.endsWith(".json", ignoreCase = true)
         }
+        val rcTexRefs = parseRenderControllerTextures(project, allPaths)
+
         for (relPath in entityJsonFiles) {
             runCatching {
                 val raw = workspaceManager.resolveSafe(project, relPath).readText()
                 val root = json.parseToJsonElement(raw).jsonObject
-                val clientEntity = root["minecraft:client_entity"]?.jsonObject ?: return@runCatching
-                val desc = clientEntity["description"]?.jsonObject ?: return@runCatching
+                val section = root["minecraft:client_entity"]?.jsonObject
+                    ?: root["minecraft:attachable"]?.jsonObject
+                    ?: return@runCatching
+                val desc = section["description"]?.jsonObject ?: return@runCatching
                 val geoIds = desc["geometry"]?.jsonObject?.values
                     ?.mapNotNull { runCatching { it.jsonPrimitive.content }.getOrNull() }
                     ?: emptyList()
@@ -189,13 +451,49 @@ class ModelsViewModel @Inject constructor(
                     ?.mapNotNull { (layer, el) ->
                         val texRef = runCatching { el.jsonPrimitive.content }.getOrNull() ?: return@mapNotNull null
                         val resolved = resolveRpTexturePath(project, texRef, pngPaths) ?: return@mapNotNull null
-                        ResolvedEntityTexture(layer, resolved)
+                        val src = if (relPath.contains("/attachables/", true)) "attachable" else "client_entity"
+                        ResolvedEntityTexture(layer, resolved, src)
                     } ?: emptyList()
 
                 if (texEntries.isNotEmpty()) {
                     for (gId in geoIds) {
                         out.getOrPut(gId) { mutableListOf() }.addAll(texEntries)
                     }
+                }
+                // Also inspect linked render controllers if any
+                val rcArr = desc["render_controllers"]?.jsonArray
+                if (rcArr != null && texEntries.isNotEmpty()) {
+                    for (rcEl in rcArr) {
+                        val rcName = when (rcEl) {
+                            is JsonPrimitive -> rcEl.content
+                            is JsonObject -> rcEl.keys.firstOrNull()
+                            else -> null
+                        } ?: continue
+                        val hintedLayers = rcTexRefs[rcName].orEmpty()
+                        for (gId in geoIds) {
+                            texEntries.filter { e ->
+                                hintedLayers.any { it.contains("Texture.${e.layerName}") }
+                            }.forEach { matchedTex ->
+                                out.getOrPut(gId) { mutableListOf() }.add(0, matchedTex.copy(sourceLabel = "render_controller"))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private fun parseRenderControllerTextures(project: AddonProject, allPaths: List<String>): Map<String, List<String>> {
+        val out = mutableMapOf<String, List<String>>()
+        allPaths.filter { it.contains("/render_controllers/", true) && it.endsWith(".json", true) }.forEach { rel ->
+            runCatching {
+                val root = json.parseToJsonElement(workspaceManager.resolveSafe(project, rel).readText()).jsonObject
+                root["render_controllers"]?.jsonObject?.forEach { (id, body) ->
+                    val arr = body.jsonObject["textures"]?.jsonArray?.mapNotNull {
+                        runCatching { it.jsonPrimitive.content }.getOrNull()
+                    } ?: emptyList()
+                    out[id] = arr
                 }
             }
         }
@@ -207,7 +505,7 @@ class ModelsViewModel @Inject constructor(
         texRef: String,
         pngPaths: List<String>
     ): String? {
-        val clean = texRef.removePrefix("./").removeSuffix(".png")
+        val clean = texRef.removePrefix("./").removeSuffix(".png").removeSuffix(".tga")
         val direct = "${project.rpDirName}/$clean.png"
         if (pngPaths.any { it.equals(direct, ignoreCase = true) }) {
             return pngPaths.first { it.equals(direct, ignoreCase = true) }
@@ -218,7 +516,11 @@ class ModelsViewModel @Inject constructor(
         } ?: pngPaths.firstOrNull { it.contains(clean, ignoreCase = true) }
     }
 
-    fun loadModelFile(relativePath: String, targetGeometryId: String? = null) {
+    fun loadModelFile(
+        relativePath: String,
+        targetGeometryId: String? = null,
+        skipAutoTexture: Boolean = false
+    ) {
         val proj = _uiState.value.activeProject ?: return
         modelLoadJob?.cancel()
         modelLoadJob = viewModelScope.launch {
@@ -227,6 +529,7 @@ class ModelsViewModel @Inject constructor(
                     selectedModelPath = relativePath,
                     selectedGeometryId = targetGeometryId,
                     isLoadingModel = true,
+                    dismissedLocatorPill = false,
                     glError = null
                 )
             }
@@ -234,8 +537,7 @@ class ModelsViewModel @Inject constructor(
             val simplified = _uiState.value.simplifiedView
             val (res, smallRawText) = withContext(Dispatchers.IO) {
                 val parsed = modelParser.parseGeometryFile(file, targetGeometryId, simplified)
-                // Only read full raw text into state for modest files (< 2 MB) to avoid heap bloat; Blockbench uses it when needed
-                val rawSnippet = if (file.exists() && file.length() <= 2L * 1024 * 1024) {
+                val rawSnippet = if (file.exists() && file.length() <= 2L * 1024 * 1024 && !relativePath.endsWith(".zip", true)) {
                     runCatching { file.readText() }.getOrElse { "" }
                 } else ""
                 parsed to rawSnippet
@@ -245,7 +547,15 @@ class ModelsViewModel @Inject constructor(
                 rawText = smallRawText.ifBlank { _uiState.value.rawModelJson },
                 resetCam = true
             )
-            autoResolveTextureForCurrentModel()
+            // Restore remembered animation for this model if any
+            rememberedAnimations[relativePath]?.let { (animPath, animIdx) ->
+                if (animPath == _uiState.value.selectedAnimationPath && animIdx < _uiState.value.animations.size) {
+                    _uiState.update { it.copy(activeAnimationIndex = animIdx, animTimeSec = 0f) }
+                }
+            }
+            if (!skipAutoTexture) {
+                autoResolveTextureForCurrentModel()
+            }
         }
     }
 
@@ -296,6 +606,9 @@ class ModelsViewModel @Inject constructor(
                 availableGeometries = res.availableGeometries,
                 selectedGeometryId = res.selectedGeometryId ?: res.geometry?.identifier,
                 totalCubesInSource = res.totalCubesInSource,
+                totalPolysInSource = res.totalPolysInSource,
+                locatorsCount = res.locatorsCount,
+                diagnosticsNote = res.diagnosticsNote,
                 recommendSimplified = res.recommendSimplified,
                 warnings = res.warnings,
                 parseError = res.errorMessage,
@@ -311,34 +624,61 @@ class ModelsViewModel @Inject constructor(
 
     private fun autoResolveTextureForCurrentModel() {
         val state = _uiState.value
+        val modelKey = state.selectedModelPath
         val geoId = state.selectedGeometryId ?: state.geometry?.identifier
-        val mapped = if (geoId != null) entityGeometryTextures[geoId].orEmpty() else emptyList()
 
-        val modelStem = state.selectedModelPath
+        // 1. Remembered manual pick for this model
+        val manualPath = modelKey?.let { rememberedManualTextures[it] }?.takeIf { it in state.textureFiles }
+        if (manualPath != null) {
+            selectTextureInternal(manualPath, TextureProvenance.MANUAL, "Remembered manual pick")
+            return
+        }
+
+        // 2. client_entity / render_controllers / attachable mapping (exact or normalized geoId prefix)
+        val mapped = if (geoId != null) {
+            entityGeometryTextures[geoId]
+                ?: entityGeometryTextures.entries.firstOrNull { (k, _) ->
+                    k.equals(geoId, ignoreCase = true) || k.substringBefore(':').equals(geoId.substringBefore(':'), ignoreCase = true)
+                }?.value
+                ?: emptyList()
+        } else emptyList()
+
+        // 3. Stem match fallback (only genuine name match, never an unrelated fallback)
+        val modelStem = modelKey
             ?.substringAfterLast('/')
             ?.removeSuffix(".geo.json")
             ?.removeSuffix(".bbmodel")
+            ?.removeSuffix(".geo.zip")
             ?.lowercase()
         val stemMatches = if (!modelStem.isNullOrBlank()) {
             state.textureFiles.filter {
-                it.substringAfterLast('/').removeSuffix(".png").lowercase().contains(modelStem)
-            }.map { ResolvedEntityTexture("stem", it) }
+                val texStem = it.substringAfterLast('/').removeSuffix(".png").lowercase()
+                texStem == modelStem || texStem.contains(modelStem) || modelStem.contains(texStem)
+            }.map { ResolvedEntityTexture("stem", it, "stem") }
         } else emptyList()
 
         val combined = (mapped + stemMatches).distinctBy { it.relativePath }
-        val shouldAutoSelect = state.customTextureUriString == null &&
-            (state.selectedTexturePath == null || !state.textureFiles.contains(state.selectedTexturePath) || combined.isNotEmpty())
-        val autoPath = when {
-            combined.isNotEmpty() && (state.selectedTexturePath == null || combined.none { it.relativePath == state.selectedTexturePath }) ->
-                combined.first().relativePath
-            state.selectedTexturePath != null && state.textureFiles.contains(state.selectedTexturePath) ->
-                state.selectedTexturePath
-            else -> state.textureFiles.firstOrNull()
-        }
-
         _uiState.update { it.copy(recommendedTextures = combined) }
-        if (shouldAutoSelect && autoPath != null && autoPath != state.selectedTexturePath) {
-            selectTexture(autoPath)
+
+        val best = combined.firstOrNull()
+        if (best != null) {
+            val prov = when (best.sourceLabel) {
+                "render_controller" -> TextureProvenance.RENDER_CONTROLLER
+                "stem" -> TextureProvenance.STEM
+                else -> TextureProvenance.CLIENT_ENTITY
+            }
+            selectTextureInternal(best.relativePath, prov, "${prov.label}: ${best.relativePath.substringAfterLast('/')}")
+        } else {
+            // Do NOT silently bind a random unrelated texture
+            _uiState.update {
+                it.copy(
+                    selectedTexturePath = null,
+                    customTextureUriString = null,
+                    selectedTextureDataUrl = null,
+                    textureProvenance = TextureProvenance.NONE,
+                    textureProvenanceDetail = "No texture matched — Pick"
+                )
+            }
         }
     }
 
@@ -376,6 +716,12 @@ class ModelsViewModel @Inject constructor(
         val proj = _uiState.value.activeProject ?: return
         val path = _uiState.value.selectedModelPath ?: return
         sharedState.openFileInEditor(proj.id, path, boneLine)
+    }
+
+    fun openCurrentModelInCode() {
+        val proj = _uiState.value.activeProject ?: return
+        val path = _uiState.value.selectedModelPath ?: return
+        sharedState.openFileInEditor(proj.id, path, 1)
     }
 
     fun addBoneToGeometry(name: String) {
@@ -474,7 +820,7 @@ class ModelsViewModel @Inject constructor(
             applyParsedModelResult(res = res, rawText = updatedJson, resetCam = false)
             val proj = _uiState.value.activeProject
             val path = _uiState.value.selectedModelPath
-            if (proj != null && path != null) {
+            if (proj != null && path != null && !path.endsWith(".zip", true)) {
                 workspaceManager.writeText(proj, path, updatedJson)
             }
             _uiState.update { it.copy(statusMessage = msg) }
@@ -482,6 +828,21 @@ class ModelsViewModel @Inject constructor(
     }
 
     fun selectTexture(relativePath: String) {
+        _uiState.value.selectedModelPath?.let { modelKey ->
+            rememberedManualTextures[modelKey] = relativePath
+        }
+        selectTextureInternal(
+            relativePath = relativePath,
+            provenance = TextureProvenance.MANUAL,
+            detail = "Manual: ${relativePath.substringAfterLast('/')}"
+        )
+    }
+
+    private fun selectTextureInternal(
+        relativePath: String,
+        provenance: TextureProvenance,
+        detail: String
+    ) {
         val proj = _uiState.value.activeProject
         viewModelScope.launch(Dispatchers.IO) {
             val dataUrl = if (proj != null) {
@@ -494,7 +855,9 @@ class ModelsViewModel @Inject constructor(
                 it.copy(
                     selectedTexturePath = relativePath,
                     customTextureUriString = null,
-                    selectedTextureDataUrl = dataUrl
+                    selectedTextureDataUrl = dataUrl,
+                    textureProvenance = provenance,
+                    textureProvenanceDetail = detail
                 )
             }
         }
@@ -509,6 +872,7 @@ class ModelsViewModel @Inject constructor(
             if (bytes != null && proj != null) {
                 val destPath = "${proj.rpDirName}/textures/entity/${modelBaseName()}_picked.png"
                 workspaceManager.writeBytes(proj, destPath, bytes)
+                _uiState.value.selectedModelPath?.let { rememberedManualTextures[it] = destPath }
                 val dataUrl = if (bytes.size <= 4 * 1024 * 1024) {
                     "data:image/png;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
                 } else null
@@ -517,6 +881,8 @@ class ModelsViewModel @Inject constructor(
                         selectedTexturePath = destPath,
                         customTextureUriString = null,
                         selectedTextureDataUrl = dataUrl,
+                        textureProvenance = TextureProvenance.MANUAL,
+                        textureProvenanceDetail = "Picked: ${destPath.substringAfterLast('/')}",
                         statusMessage = "Loaded custom texture into $destPath"
                     )
                 }
@@ -526,6 +892,8 @@ class ModelsViewModel @Inject constructor(
                     it.copy(
                         selectedTexturePath = null,
                         customTextureUriString = uri.toString(),
+                        textureProvenance = TextureProvenance.MANUAL,
+                        textureProvenanceDetail = "Device image",
                         statusMessage = "Loaded texture from device"
                     )
                 }
@@ -534,19 +902,18 @@ class ModelsViewModel @Inject constructor(
     }
 
     fun clearSelectedTexture() {
+        _uiState.value.selectedModelPath?.let { rememberedManualTextures.remove(it) }
         _uiState.update {
             it.copy(
                 selectedTexturePath = null,
                 customTextureUriString = null,
-                selectedTextureDataUrl = null
+                selectedTextureDataUrl = null,
+                textureProvenance = TextureProvenance.NONE,
+                textureProvenanceDetail = "No texture matched — Pick"
             )
         }
     }
 
-    /**
-     * Thread-safe texture decoder called on GL thread whenever texture changes OR EGL context recreates.
-     * Downsamples textures larger than [maxTexDim] (e.g. 2048px) using `inJustDecodeBounds`.
-     */
     fun decodeTextureForGl(maxTexDim: Int): DecodedTexturePayload? {
         val state = _uiState.value
         val proj = state.activeProject
@@ -583,7 +950,7 @@ class ModelsViewModel @Inject constructor(
         return DecodedTexturePayload(bitmap = bmp, sourceWidth = srcW, sourceHeight = srcH)
     }
 
-    fun loadAnimationFile(relativePath: String) {
+    fun loadAnimationFile(relativePath: String, autoSelectFirst: Boolean = true) {
         val proj = _uiState.value.activeProject ?: return
         viewModelScope.launch {
             val file = workspaceManager.resolveSafe(proj, relativePath)
@@ -591,23 +958,30 @@ class ModelsViewModel @Inject constructor(
                 modelParser.parseAnimationsFile(file)
             }
             val raw = if (file.exists() && file.length() <= 1024 * 1024) file.readText() else null
+            val targetIdx = if (autoSelectFirst && parsed.isNotEmpty()) 0 else -1
             _uiState.update {
                 it.copy(
                     selectedAnimationPath = relativePath,
                     rawAnimationJson = raw,
                     animations = parsed,
-                    activeAnimationIndex = 0,
-                    animTimeSec = 0f
+                    activeAnimationIndex = targetIdx,
+                    animTimeSec = 0f,
+                    isPlaying = targetIdx >= 0 && it.isPlaying
                 )
             }
         }
     }
 
     fun selectAnimationIndex(index: Int) {
+        val clamped = if (index < 0) -1 else index.coerceIn(0, (_uiState.value.animations.size - 1).coerceAtLeast(0))
+        _uiState.value.selectedModelPath?.let { modelKey ->
+            rememberedAnimations[modelKey] = _uiState.value.selectedAnimationPath to clamped
+        }
         _uiState.update {
             it.copy(
-                activeAnimationIndex = index.coerceIn(0, (it.animations.size - 1).coerceAtLeast(0)),
-                animTimeSec = 0f
+                activeAnimationIndex = clamped,
+                animTimeSec = 0f,
+                isPlaying = if (clamped < 0) false else it.isPlaying
             )
         }
     }
@@ -615,6 +989,9 @@ class ModelsViewModel @Inject constructor(
     fun toggleAnimLoop() = _uiState.update { it.copy(animLoop = !it.animLoop) }
 
     fun togglePlayAnimation() {
+        if (_uiState.value.activeAnimationIndex < 0 && _uiState.value.animations.isNotEmpty()) {
+            selectAnimationIndex(0)
+        }
         val next = !_uiState.value.isPlaying
         _uiState.update { it.copy(isPlaying = next) }
         playbackJob?.cancel()
@@ -627,10 +1004,10 @@ class ModelsViewModel @Inject constructor(
                     val dt = ((nowNs - lastNs) / 1_000_000_000f).coerceIn(0f, 0.08f)
                     lastNs = nowNs
                     val s = _uiState.value
-                    val anim = s.animations.getOrNull(s.activeAnimationIndex)
-                    val len = anim?.lengthSeconds?.coerceAtLeast(0.1f) ?: 2f
+                    val anim = s.animations.getOrNull(s.activeAnimationIndex) ?: break
+                    val len = anim.lengthSeconds.coerceAtLeast(0.1f)
                     val advanced = s.animTimeSec + dt * s.animSpeed
-                    val loop = anim?.loop ?: s.animLoop
+                    val loop = anim.loop || s.animLoop
                     if (s.animLoop || loop) {
                         _uiState.update { it.copy(animTimeSec = advanced % len) }
                     } else if (advanced >= len) {
@@ -653,6 +1030,11 @@ class ModelsViewModel @Inject constructor(
     fun toggleWireframeOverlay() = _uiState.update { it.copy(wireframeOverlay = !it.wireframeOverlay) }
     fun toggleGrid() = _uiState.update { it.copy(showGrid = !it.showGrid) }
     fun toggleSteveRef() = _uiState.update { it.copy(showSteveRef = !it.showSteveRef) }
+    fun toggleShowLocators() = _uiState.update { it.copy(showLocators = !it.showLocators) }
+    fun toggleMipmaps() = _uiState.update { it.copy(useMipmaps = !it.useMipmaps) }
+    fun dismissLocatorPill() = _uiState.update { it.copy(dismissedLocatorPill = true) }
+    fun toggleFullscreenViewport() = _uiState.update { it.copy(isFullscreenViewport = !it.isFullscreenViewport) }
+    fun setDiagnosticsSheetVisible(visible: Boolean) = _uiState.update { it.copy(showDiagnosticsSheet = visible) }
     fun toggleStatsHud() = _uiState.update { it.copy(showStatsHud = !it.showStatsHud) }
     fun triggerResetCamera() = _uiState.update { it.copy(cameraResetToken = it.cameraResetToken + 1) }
     fun updateStats(snapshot: ViewerStatsSnapshot) = _uiState.update { it.copy(stats = snapshot) }
@@ -662,7 +1044,7 @@ class ModelsViewModel @Inject constructor(
 
     private fun modelBaseName(): String {
         val selected = _uiState.value.selectedModelPath?.substringAfterLast('/')
-            ?.removeSuffix(".geo.json")?.removeSuffix(".bbmodel")
+            ?.removeSuffix(".geo.json")?.removeSuffix(".bbmodel")?.removeSuffix(".geo.zip")
         if (!selected.isNullOrBlank()) return selected
         val geoId = _uiState.value.geometry?.identifier?.substringAfterLast('.')?.replace(Regex("[^a-zA-Z0-9_-]"), "_")
         return geoId?.takeIf { it.isNotBlank() } ?: "custom_model"
@@ -720,6 +1102,8 @@ class ModelsViewModel @Inject constructor(
                     selectedTexturePath = path,
                     customTextureUriString = null,
                     selectedTextureDataUrl = dataUrl,
+                    textureProvenance = TextureProvenance.MANUAL,
+                    textureProvenanceDetail = "Blockbench: ${path.substringAfterLast('/')}",
                     statusMessage = "Exported texture to $path"
                 )
             }
@@ -758,6 +1142,7 @@ class ModelsViewModel @Inject constructor(
     override fun onCleared() {
         playbackJob?.cancel()
         modelLoadJob?.cancel()
+        scanJob?.cancel()
         super.onCleared()
     }
 }

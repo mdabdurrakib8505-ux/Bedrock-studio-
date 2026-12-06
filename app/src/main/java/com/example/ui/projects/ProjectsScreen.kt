@@ -5,6 +5,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -30,12 +31,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Code
@@ -51,6 +54,7 @@ import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PlayArrow
@@ -76,11 +80,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -102,13 +109,16 @@ import androidx.core.content.FileProvider
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
+import com.example.core.model.AddonProject
 import com.example.core.model.ConflictResolution
 import com.example.core.model.ExportFormat
 import com.example.core.model.FileNode
 import com.example.core.model.FileSortMode
 import com.example.core.model.FileType
 import com.example.core.model.PackSide
+import com.example.core.model.ValidationTargetMode
 import com.example.ui.assets.AssetToolsModal
+import kotlinx.coroutines.delay
 
 @Composable
 fun ProjectsScreen(
@@ -117,24 +127,53 @@ fun ProjectsScreen(
     viewModel: ProjectsViewModel = hiltViewModel()
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val settings by viewModel.settingsFlow.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
 
     var showCreateProject by remember { mutableStateOf(false) }
     var showExportDialog by remember { mutableStateOf(false) }
-    var showValidatorDialog by remember { mutableStateOf(false) }
     var showHistoryDialog by remember { mutableStateOf(false) }
     var showAssetTools by remember { mutableStateOf(false) }
-    var showNewFileDialog by remember { mutableStateOf<Boolean?>(null) } // true=dir, false=file
+    var showNewFileDialog by remember { mutableStateOf<Boolean?>(null) }
     var renameTarget by remember { mutableStateOf<FileNode?>(null) }
-    var moveOrCopyMode by remember { mutableStateOf<Boolean?>(null) } // true=move, false=copy
+    var moveOrCopyMode by remember { mutableStateOf<Boolean?>(null) }
     var pendingSafExport by remember { mutableStateOf<Pair<ExportFormat, Boolean>?>(null) }
+    var pendingBackupDelete by remember { mutableStateOf<Triple<AddonProject, ExportFormat, Boolean>?>(null) }
     var sortMenuExpanded by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.statusMessage) {
         state.statusMessage?.let { msg ->
-            snackbarHostState.showSnackbar(msg)
+            val hasCleanReport = state.lastCompletedImportReport?.hasActionableProblems == false &&
+                msg.startsWith("Imported ")
+            val res = snackbarHostState.showSnackbar(
+                message = msg,
+                actionLabel = if (hasCleanReport) "Summary" else null,
+                duration = SnackbarDuration.Short
+            )
+            if (res == SnackbarResult.ActionPerformed && hasCleanReport) {
+                viewModel.reopenLastImportReport()
+            }
             viewModel.clearStatusMessage()
+        }
+    }
+
+    LaunchedEffect(state.undoTrashPrompt?.trashId) {
+        val entry = state.undoTrashPrompt ?: return@LaunchedEffect
+        val snackResult = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+            snackbarHostState.showSnackbar(
+                message = "Moved '${entry.name}' to Trash (30 days)",
+                actionLabel = "Undo",
+                duration = SnackbarDuration.Indefinite
+            )
+        }
+        if (snackResult == null) {
+            snackbarHostState.currentSnackbarData?.dismiss()
+        }
+        if (snackResult == SnackbarResult.ActionPerformed) {
+            viewModel.undoLastTrashProject()
+        } else {
+            viewModel.clearTrashUndoPrompt()
         }
     }
 
@@ -153,6 +192,16 @@ fun ProjectsScreen(
             viewModel.exportToSafUri(req.first, req.second, uri)
         }
         pendingSafExport = null
+    }
+
+    val backupBeforeDeleteLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri: Uri? ->
+        val req = pendingBackupDelete
+        if (uri != null && req != null) {
+            viewModel.exportBackupAndMoveToTrash(req.first, req.second, uri, req.third)
+        }
+        pendingBackupDelete = null
     }
 
     val cloudBackupLauncher = rememberLauncherForActivityResult(
@@ -183,14 +232,13 @@ fun ProjectsScreen(
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Project switcher + Cloud/Import actions
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text("Projects", style = MaterialTheme.typography.headlineSmall)
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                     IconButton(onClick = {
                         importPicker.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
                     }) {
@@ -199,7 +247,7 @@ fun ProjectsScreen(
                     IconButton(onClick = {
                         cloudBackupLauncher.launch("bedrock_studio_backup.bsbackup")
                     }) {
-                        Icon(Icons.Default.CloudUpload, contentDescription = "Backup workspace to Google Drive or SAF")
+                        Icon(Icons.Default.CloudUpload, contentDescription = "Backup workspace")
                     }
                     IconButton(onClick = {
                         cloudRestoreLauncher.launch(arrayOf("*/*"))
@@ -211,13 +259,44 @@ fun ProjectsScreen(
 
             if (state.importProgress != null) {
                 val p = state.importProgress!!
-                Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = RoundedCornerShape(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    Row(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Importing ${p.processedEntries} entries • ${formatBytes(p.processedBytes)} (${p.currentFile.substringAfterLast('/')})", style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                val phases = listOf("Unpacking", "Detecting packs", "Indexing", "Validating")
+                val activeStep = phases.indexOfFirst { it.equals(p.phase, ignoreCase = true) }.coerceAtLeast(0)
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${p.phase} • ${p.processedEntries} entries • ${formatBytes(p.processedBytes)}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = p.currentFile.substringAfterLast('/'),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            TextButton(onClick = { viewModel.cancelImport() }) { Text("Cancel") }
                         }
-                        TextButton(onClick = { viewModel.cancelImport() }) { Text("Cancel") }
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            phases.forEachIndexed { idx, label ->
+                                val active = idx <= activeStep
+                                Text(
+                                    text = if (idx == activeStep) "• $label" else label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontWeight = if (idx == activeStep) FontWeight.Bold else FontWeight.Normal
+                                )
+                            }
+                        }
                     }
                 }
             } else if (state.isBusy) {
@@ -232,15 +311,130 @@ fun ProjectsScreen(
                 return@Column
             }
 
+            // Multi-select project batch bar
+            if (state.projectMultiSelectMode) {
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("${state.selectedProjectIds.size} project(s) selected", style = MaterialTheme.typography.labelLarge)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Button(
+                                onClick = { viewModel.requestRemoveSelectedProjects() },
+                                enabled = state.selectedProjectIds.isNotEmpty()
+                            ) { Text("Delete Selected") }
+                            TextButton(onClick = { viewModel.toggleProjectMultiSelect() }) { Text("Cancel") }
+                        }
+                    }
+                }
+            }
+
+            // Project Selector Chips / Cards with 48dp touch-target Cross (X) and Overflow menu
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(state.projects, key = { it.id }) { proj ->
                     val selected = proj.id == state.activeProject?.id
-                    FilterChip(
-                        selected = selected,
-                        onClick = { viewModel.selectProject(proj.id) },
-                        label = { Text("${proj.name} (${formatBytes(proj.storageBytes)})") },
+                    val checked = proj.id in state.selectedProjectIds
+                    var menuOpen by remember { mutableStateOf(false) }
+
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                        border = if (selected) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
                         modifier = Modifier.testTag("project_chip_${proj.id}")
-                    )
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (state.projectMultiSelectMode) {
+                                IconButton(
+                                    onClick = { viewModel.toggleSelectProjectId(proj.id) },
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
+                                    Icon(
+                                        if (checked) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
+                                        contentDescription = "Select ${proj.name}"
+                                    )
+                                }
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .clickable {
+                                        if (state.projectMultiSelectMode) viewModel.toggleSelectProjectId(proj.id)
+                                        else viewModel.selectProject(proj.id)
+                                    }
+                                    .padding(vertical = 6.dp, horizontal = 4.dp)
+                            ) {
+                                Text(
+                                    text = proj.name,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${formatBytes(proj.storageBytes)}${if (proj.linkedRepoName != null) " • Git" else ""}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Box {
+                                IconButton(
+                                    onClick = { menuOpen = true },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("project_menu_${proj.id}")
+                                ) {
+                                    Icon(Icons.Default.MoreVert, contentDescription = "Options for ${proj.name}", modifier = Modifier.size(18.dp))
+                                }
+                                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                                    DropdownMenuItem(
+                                        text = { Text("Overview") },
+                                        leadingIcon = { Icon(Icons.Default.Info, null) },
+                                        onClick = { menuOpen = false; viewModel.openProjectOverview(proj.id) }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Rename") },
+                                        leadingIcon = { Icon(Icons.Default.DriveFileRenameOutline, null) },
+                                        onClick = { menuOpen = false; viewModel.openRenameProject(proj) }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Duplicate") },
+                                        leadingIcon = { Icon(Icons.Default.ContentCopy, null) },
+                                        onClick = { menuOpen = false; viewModel.duplicateProject(proj.id) }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Select Multiple") },
+                                        leadingIcon = { Icon(Icons.Default.CheckBox, null) },
+                                        onClick = {
+                                            menuOpen = false
+                                            if (!state.projectMultiSelectMode) viewModel.toggleProjectMultiSelect()
+                                            viewModel.toggleSelectProjectId(proj.id)
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Remove") },
+                                        leadingIcon = { Icon(Icons.Default.Delete, null) },
+                                        onClick = { menuOpen = false; viewModel.requestRemoveProject(proj) }
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = { viewModel.requestRemoveProject(proj) },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("remove_project_${proj.id}")
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = "Remove ${proj.name}", modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
                 }
             }
 
@@ -269,10 +463,20 @@ fun ProjectsScreen(
                 AssistChip(
                     onClick = {
                         viewModel.runValidation()
-                        showValidatorDialog = true
+                        viewModel.setValidatorDialogVisible(true)
                     },
                     label = { Text("Validate") },
                     leadingIcon = { Icon(Icons.Default.Verified, null, modifier = Modifier.size(16.dp)) }
+                )
+                AssistChip(
+                    onClick = { viewModel.openDependencyGraph() },
+                    label = { Text("Graph") },
+                    leadingIcon = { Icon(Icons.Default.AccountTree, null, modifier = Modifier.size(16.dp)) }
+                )
+                AssistChip(
+                    onClick = { viewModel.openProjectOverview(project.id) },
+                    label = { Text("Overview") },
+                    leadingIcon = { Icon(Icons.Default.Info, null, modifier = Modifier.size(16.dp)) }
                 )
                 AssistChip(
                     onClick = { showHistoryDialog = true },
@@ -314,7 +518,7 @@ fun ProjectsScreen(
                 }
             }
 
-            // Search, Sort, New File/Folder, Breadcrumbs
+            // Search, Sort, New File/Folder
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -360,7 +564,6 @@ fun ProjectsScreen(
                 }
             }
 
-            // Multi-select batch action bar
             if (state.selectedPaths.isNotEmpty()) {
                 Surface(
                     color = MaterialTheme.colorScheme.secondaryContainer,
@@ -389,7 +592,6 @@ fun ProjectsScreen(
                 }
             }
 
-            // Hierarchical File Tree
             val visibleNodes = remember(state.files, state.expandedFolders, state.searchQuery, state.filterType) {
                 if (state.searchQuery.isNotBlank() || state.filterType != null) {
                     state.files.filter { !it.isDirectory }
@@ -416,10 +618,7 @@ fun ProjectsScreen(
                         onPin = { viewModel.togglePin(node.relativePath) },
                         onRename = { renameTarget = node },
                         onDuplicate = { viewModel.duplicateFile(node.relativePath) },
-                        onDelete = {
-                            viewModel.toggleSelectFile(node.relativePath)
-                            viewModel.deleteSelected()
-                        }
+                        onDelete = { viewModel.deleteFile(node.relativePath) }
                     )
                 }
             }
@@ -445,7 +644,85 @@ fun ProjectsScreen(
     }
 
     state.importReport?.let { rep ->
-        ImportReportDialog(report = rep, onDismiss = { viewModel.dismissImportReport() })
+        ImportReportDialog(
+            report = rep,
+            onOpenProject = {
+                viewModel.selectProject(rep.projectId)
+                viewModel.dismissImportReport()
+            },
+            onViewInProblems = { viewModel.openProblemsFromReport(rep) },
+            onJumpToFile = { path, line ->
+                viewModel.openFileFromReport(rep.projectId, path, line)
+            },
+            onAskAiFix = { issue ->
+                viewModel.dismissImportReport()
+                onAskAiFix(rep.projectId, "Fix ${issue.severity} in ${issue.filePath}:${issue.line}: ${issue.message}")
+            },
+            onIgnoreRuleInProject = { code -> viewModel.ignoreRuleInActiveProject(code) },
+            onDismiss = { viewModel.dismissImportReport() }
+        )
+    }
+
+    if (state.removeDialogProjects.isNotEmpty()) {
+        RemoveProjectDialog(
+            projects = state.removeDialogProjects,
+            activeProjectId = state.activeProject?.id,
+            fileCounts = state.removeDialogFileCounts,
+            storageBytes = state.removeDialogStorageBytes,
+            dirtyTabCounts = state.dirtyTabCounts,
+            onDeleteToTrash = { extras -> viewModel.confirmMoveToTrash(extras) },
+            onRemoveFromListOnly = { viewModel.confirmRemoveFromListOnly() },
+            onExportBackupThenDelete = { proj, fmt, extras ->
+                pendingBackupDelete = Triple(proj, fmt, extras)
+                val outName = proj.name.lowercase().replace(" ", "_") + fmt.extension
+                backupBeforeDeleteLauncher.launch(outName)
+            },
+            onDismiss = { viewModel.dismissRemoveDialog() }
+        )
+    }
+
+    state.renameProjectTarget?.let { proj ->
+        var editedName by remember(proj.id) { mutableStateOf(proj.name) }
+        AlertDialog(
+            onDismissRequest = { viewModel.dismissRenameProject() },
+            title = { Text("Rename Project") },
+            text = {
+                OutlinedTextField(
+                    value = editedName,
+                    onValueChange = { editedName = it },
+                    label = { Text("Project name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = { viewModel.renameProject(proj.id, editedName) },
+                    enabled = editedName.isNotBlank()
+                ) { Text("Rename") }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.dismissRenameProject() }) { Text("Cancel") }
+            }
+        )
+    }
+
+    state.overviewSummary?.let { summary ->
+        ProjectOverviewDialog(
+            summary = summary,
+            onValidate = {
+                viewModel.runValidation()
+                viewModel.setValidatorDialogVisible(true)
+            },
+            onExport = { showExportDialog = true },
+            onRunInMc = {
+                viewModel.buildAndInstallInMinecraft { intent ->
+                    runCatching { context.startActivity(Intent.createChooser(intent, "Open in Minecraft")) }
+                }
+            },
+            onOpenDependencyGraph = { viewModel.openDependencyGraph() },
+            onDismiss = { viewModel.dismissProjectOverview() }
+        )
     }
 
     if (showExportDialog) {
@@ -472,18 +749,28 @@ fun ProjectsScreen(
         )
     }
 
-    if (showValidatorDialog && state.activeProject != null) {
+    if (state.showValidatorSheet && state.activeProject != null) {
+        val proj = state.activeProject!!
+        val effMode = proj.validationModeOverride ?: settings.validationMode
+        val effBadge = when (effMode) {
+            ValidationTargetMode.AUTO -> "Auto (${proj.detectedVersionLabel ?: proj.targetMcVersion.displayName})"
+            ValidationTargetMode.LATEST -> "Latest"
+            ValidationTargetMode.PINNED -> "Pinned ${proj.pinnedVersionOverride ?: settings.pinnedValidationVersion}"
+        }
         ValidationAndConverterDialog(
             issues = state.validationIssues,
-            currentMcVersion = state.activeProject!!.targetMcVersion,
+            currentMcVersion = proj.targetMcVersion,
+            effectiveTargetLabel = effBadge,
             onConvertVersion = { viewModel.convertMinecraftVersion(it) },
+            onIgnoreRule = { viewModel.ignoreRuleInActiveProject(it) },
+            onOpenValidationSettings = { viewModel.openValidationSettings() },
             onAskAiFix = { issue ->
-                onAskAiFix(state.activeProject!!.id, "Fix ${issue.severity} in ${issue.filePath}:${issue.line}: ${issue.message}")
+                onAskAiFix(proj.id, "Fix ${issue.severity} in ${issue.filePath}:${issue.line}: ${issue.message}")
             },
             onJumpToFile = { path, line ->
-                onOpenInEditor(state.activeProject!!.id, path, line)
+                onOpenInEditor(proj.id, path, line)
             },
-            onDismiss = { showValidatorDialog = false }
+            onDismiss = { viewModel.setValidatorDialogVisible(false) }
         )
     }
 
@@ -566,6 +853,14 @@ fun ProjectsScreen(
                 }) { Text(if (isMove) "Move" else "Copy") }
             },
             dismissButton = { TextButton(onClick = { moveOrCopyMode = null }) { Text("Cancel") } }
+        )
+    }
+
+    state.pendingGraphImpact?.let { pending ->
+        DependencyImpactDialog(
+            pending = pending,
+            onConfirm = { viewModel.confirmPendingGraphImpact() },
+            onDismiss = { viewModel.dismissPendingGraphImpact() }
         )
     }
 }

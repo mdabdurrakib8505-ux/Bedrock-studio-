@@ -7,6 +7,7 @@ import com.example.core.database.FilePinDao
 import com.example.core.database.FilePinEntity
 import com.example.core.database.ProjectDao
 import com.example.core.database.ProjectEntity
+import com.example.core.datastore.ProjectValidationOverride
 import com.example.core.datastore.SettingsDataStore
 import com.example.core.model.AddonProject
 import com.example.core.model.FileNode
@@ -16,12 +17,19 @@ import com.example.core.model.FileUndoAction
 import com.example.core.model.MinecraftTargetVersion
 import com.example.core.model.PackSide
 import com.example.core.model.ProjectTemplate
+import com.example.core.model.TrashEntry
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -45,6 +53,9 @@ class ProjectWorkspaceManager @Inject constructor(
     private val json: Json
 ) {
     private val undoStack = ArrayDeque<FileUndoAction>()
+    private val trashMutex = Mutex()
+    private val _trashItemsFlow = MutableStateFlow<List<TrashEntry>>(emptyList())
+    val trashItemsFlow: StateFlow<List<TrashEntry>> = _trashItemsFlow.asStateFlow()
 
     val projectsRootDir: File
         get() = File(context.filesDir, "projects").apply { mkdirs() }
@@ -55,16 +66,31 @@ class ProjectWorkspaceManager @Inject constructor(
     val snapshotsRootDir: File
         get() = File(context.filesDir, "snapshots").apply { mkdirs() }
 
+    val trashRootDir: File
+        get() = File(context.filesDir, "trash").apply { mkdirs() }
+
+    private val trashIndexFile: File
+        get() = File(trashRootDir, "trash_index.json")
+
+    init {
+        _trashItemsFlow.value = readTrashIndexUnsafe()
+    }
+
     fun observeProjects(): Flow<List<AddonProject>> =
-        projectDao.observeAll().combine(settingsDataStore.settingsFlow) { list, _ ->
-            list.map { entity -> entity.toDomain() }
+        combine(
+            projectDao.observeAll(),
+            settingsDataStore.projectValidationOverridesFlow
+        ) { list, overrides ->
+            list.map { entity -> entity.toDomain(overrides[entity.id]) }
         }
 
     fun observePins(projectId: String): Flow<List<FilePinEntity>> =
         filePinDao.observeForProject(projectId)
 
-    suspend fun getProject(projectId: String): AddonProject? =
-        projectDao.getById(projectId)?.toDomain()
+    suspend fun getProject(projectId: String): AddonProject? {
+        val overrides = settingsDataStore.projectValidationOverridesFlow.first()
+        return projectDao.getById(projectId)?.toDomain(overrides[projectId])
+    }
 
     suspend fun createProject(
         name: String,
@@ -95,19 +121,228 @@ class ProjectWorkspaceManager @Inject constructor(
         )
         projectDao.upsert(entity)
         settingsDataStore.setActiveProjectId(id)
-        entity.toDomain()
+        entity.toDomain(null)
+    }
+
+    suspend fun renameProject(projectId: String, newName: String) = withContext(Dispatchers.IO) {
+        val clean = newName.trim()
+        if (clean.isEmpty()) return@withContext
+        val existing = projectDao.getById(projectId) ?: return@withContext
+        projectDao.upsert(existing.copy(name = clean, updatedAt = System.currentTimeMillis()))
+    }
+
+    suspend fun duplicateProject(projectId: String): AddonProject? = withContext(Dispatchers.IO) {
+        val source = projectDao.getById(projectId) ?: return@withContext null
+        val srcDir = File(source.rootPath)
+        if (!srcDir.exists()) return@withContext null
+
+        val newId = "proj_${UUID.randomUUID().toString().take(8)}"
+        val destDir = File(projectsRootDir, newId).apply { mkdirs() }
+        srcDir.copyRecursively(destDir, overwrite = true)
+
+        val existingNames = projectDao.observeAll().first().map { it.name }.toSet()
+        var copyName = "${source.name} Copy"
+        var n = 2
+        while (copyName in existingNames) {
+            copyName = "${source.name} Copy $n"
+            n++
+        }
+
+        val entity = source.copy(
+            id = newId,
+            name = copyName,
+            rootPath = destDir.canonicalPath,
+            linkedRepoOwner = null,
+            linkedRepoName = null,
+            linkedBranch = null,
+            lastSyncedSha = null,
+            updatedAt = System.currentTimeMillis()
+        )
+        projectDao.upsert(entity)
+        settingsDataStore.setActiveProjectId(newId)
+        entity.toDomain(null)
+    }
+
+    /**
+     * Moves a project cleanly into the 30-day Trash bin (`files/trash/`) so Undo or Trash recovery
+     * can restore all files, pack linkage, and metadata within 30 days.
+     */
+    suspend fun moveProjectToTrash(projectId: String, deleteExtras: Boolean = false): TrashEntry? =
+        withContext(Dispatchers.IO) {
+            val entity = projectDao.getById(projectId) ?: return@withContext null
+            val srcDir = File(entity.rootPath)
+            val trashId = "trash_${UUID.randomUUID().toString().take(10)}"
+            val destDir = File(trashRootDir, trashId)
+
+            val sizeBytes = calculateStorageBytes(srcDir)
+            val fileCount = if (srcDir.exists()) srcDir.walkTopDown().count { it.isFile } else 0
+
+            if (srcDir.exists()) {
+                val moved = srcDir.renameTo(destDir)
+                if (!moved) {
+                    destDir.mkdirs()
+                    srcDir.copyRecursively(destDir, overwrite = true)
+                    srcDir.deleteRecursively()
+                }
+            } else {
+                destDir.mkdirs()
+            }
+
+            if (deleteExtras) {
+                File(snapshotsRootDir, projectId).deleteRecursively()
+                settingsDataStore.clearProjectState(projectId)
+            }
+
+            val now = System.currentTimeMillis()
+            val entry = TrashEntry(
+                trashId = trashId,
+                projectId = entity.id,
+                name = entity.name,
+                description = entity.description,
+                bpDirName = entity.bpDirName,
+                rpDirName = entity.rpDirName,
+                targetMcVersion = entity.targetMcVersion,
+                originalRootPath = entity.rootPath,
+                trashDirPath = destDir.canonicalPath,
+                deletedAt = now,
+                expiresAt = now + THIRTY_DAYS_MS,
+                sizeBytes = sizeBytes,
+                fileCount = fileCount,
+                includesExtras = deleteExtras,
+                linkedRepoOwner = entity.linkedRepoOwner,
+                linkedRepoName = entity.linkedRepoName,
+                linkedBranch = entity.linkedBranch,
+                lastSyncedSha = entity.lastSyncedSha
+            )
+
+            trashMutex.withLock {
+                val current = readTrashIndexUnsafe().filterNot { it.trashId == trashId || it.projectId == projectId }
+                writeTrashIndexUnsafe(listOf(entry) + current)
+            }
+
+            projectDao.deleteById(projectId)
+            switchActiveProjectIfNeeded(projectId)
+            entry
+        }
+
+    suspend fun removeProjectFromListOnly(projectId: String) = withContext(Dispatchers.IO) {
+        projectDao.getById(projectId) ?: return@withContext
+        projectDao.deleteById(projectId)
+        switchActiveProjectIfNeeded(projectId)
+    }
+
+    suspend fun restoreFromTrash(trashId: String): AddonProject? = withContext(Dispatchers.IO) {
+        val entry = trashMutex.withLock {
+            val list = readTrashIndexUnsafe()
+            val found = list.firstOrNull { it.trashId == trashId } ?: return@withContext null
+            writeTrashIndexUnsafe(list.filterNot { it.trashId == trashId })
+            found
+        }
+        val trashDir = File(entry.trashDirPath)
+        val restoreDir = File(entry.originalRootPath)
+        if (trashDir.exists()) {
+            restoreDir.parentFile?.mkdirs()
+            if (restoreDir.exists()) restoreDir.deleteRecursively()
+            if (!trashDir.renameTo(restoreDir)) {
+                restoreDir.mkdirs()
+                trashDir.copyRecursively(restoreDir, overwrite = true)
+                trashDir.deleteRecursively()
+            }
+        } else {
+            restoreDir.mkdirs()
+        }
+
+        val entity = ProjectEntity(
+            id = entry.projectId,
+            name = entry.name,
+            description = entry.description,
+            rootPath = restoreDir.canonicalPath,
+            bpDirName = entry.bpDirName,
+            rpDirName = entry.rpDirName,
+            targetMcVersion = entry.targetMcVersion,
+            linkedRepoOwner = entry.linkedRepoOwner,
+            linkedRepoName = entry.linkedRepoName,
+            linkedBranch = entry.linkedBranch,
+            lastSyncedSha = entry.lastSyncedSha,
+            updatedAt = System.currentTimeMillis()
+        )
+        projectDao.upsert(entity)
+        settingsDataStore.setActiveProjectId(entity.id)
+        val overrides = settingsDataStore.projectValidationOverridesFlow.first()
+        entity.toDomain(overrides[entity.id])
+    }
+
+    suspend fun permanentlyDeleteTrashItem(trashId: String) = withContext(Dispatchers.IO) {
+        val removed = trashMutex.withLock {
+            val list = readTrashIndexUnsafe()
+            val target = list.firstOrNull { it.trashId == trashId }
+            writeTrashIndexUnsafe(list.filterNot { it.trashId == trashId })
+            target
+        } ?: return@withContext
+        File(removed.trashDirPath).deleteRecursively()
+        File(snapshotsRootDir, removed.projectId).deleteRecursively()
+        settingsDataStore.clearProjectState(removed.projectId)
+    }
+
+    suspend fun emptyTrash(): Int = withContext(Dispatchers.IO) {
+        val items = trashMutex.withLock {
+            val list = readTrashIndexUnsafe()
+            writeTrashIndexUnsafe(emptyList())
+            list
+        }
+        items.forEach { item ->
+            File(item.trashDirPath).deleteRecursively()
+            File(snapshotsRootDir, item.projectId).deleteRecursively()
+            settingsDataStore.clearProjectState(item.projectId)
+        }
+        items.size
+    }
+
+    suspend fun purgeExpiredTrash(nowMs: Long = System.currentTimeMillis()): Int = withContext(Dispatchers.IO) {
+        val expired = trashMutex.withLock {
+            val list = readTrashIndexUnsafe()
+            val (dead, keep) = list.partition { it.expiresAt <= nowMs }
+            if (dead.isNotEmpty()) {
+                writeTrashIndexUnsafe(keep)
+            }
+            dead
+        }
+        expired.forEach { item ->
+            File(item.trashDirPath).deleteRecursively()
+            File(snapshotsRootDir, item.projectId).deleteRecursively()
+            settingsDataStore.clearProjectState(item.projectId)
+        }
+        expired.size
     }
 
     suspend fun deleteProject(projectId: String) = withContext(Dispatchers.IO) {
         val entity = projectDao.getById(projectId) ?: return@withContext
         File(entity.rootPath).deleteRecursively()
         File(snapshotsRootDir, projectId).deleteRecursively()
+        settingsDataStore.clearProjectState(projectId)
         projectDao.deleteById(projectId)
+        switchActiveProjectIfNeeded(projectId)
+    }
+
+    private suspend fun switchActiveProjectIfNeeded(removedProjectId: String) {
         val active = settingsDataStore.activeProjectIdFlow.first()
-        if (active == projectId) {
+        if (active == removedProjectId) {
             val next = projectDao.observeAll().first().firstOrNull()
             settingsDataStore.setActiveProjectId(next?.id)
         }
+    }
+
+    private fun readTrashIndexUnsafe(): List<TrashEntry> {
+        if (!trashIndexFile.exists()) return emptyList()
+        return runCatching {
+            json.decodeFromString<List<TrashEntry>>(trashIndexFile.readText())
+        }.getOrElse { emptyList() }
+    }
+
+    private fun writeTrashIndexUnsafe(entries: List<TrashEntry>) {
+        trashRootDir.mkdirs()
+        trashIndexFile.writeText(json.encodeToString(entries))
+        _trashItemsFlow.value = entries
     }
 
     suspend fun updateProjectGitLink(
@@ -483,7 +718,8 @@ class ProjectWorkspaceManager @Inject constructor(
     suspend fun upsertImportedProject(entity: ProjectEntity): AddonProject {
         projectDao.upsert(entity)
         settingsDataStore.setActiveProjectId(entity.id)
-        return entity.toDomain()
+        val overrides = settingsDataStore.projectValidationOverridesFlow.first()
+        return entity.toDomain(overrides[entity.id])
     }
 
     private fun pushUndo(action: FileUndoAction) {
@@ -497,7 +733,7 @@ class ProjectWorkspaceManager @Inject constructor(
         }
     }
 
-    private fun ProjectEntity.toDomain(): AddonProject {
+    private fun ProjectEntity.toDomain(valOverride: ProjectValidationOverride?): AddonProject {
         val mcVer = runCatching { MinecraftTargetVersion.valueOf(targetMcVersion) }
             .getOrElse { MinecraftTargetVersion.MC_1_21_0 }
         return AddonProject(
@@ -513,7 +749,15 @@ class ProjectWorkspaceManager @Inject constructor(
             linkedBranch = linkedBranch,
             lastSyncedSha = lastSyncedSha,
             updatedAt = updatedAt,
-            storageBytes = calculateStorageBytes(File(rootPath))
+            storageBytes = calculateStorageBytes(File(rootPath)),
+            detectedVersionLabel = valOverride?.detectedVersionLabel?.takeIf { it.isNotBlank() },
+            validationModeOverride = valOverride?.validationModeOverride,
+            pinnedVersionOverride = valOverride?.pinnedVersionOverride,
+            ignoredRuleCodes = valOverride?.ignoredRuleCodes ?: emptySet()
         )
+    }
+
+    companion object {
+        const val THIRTY_DAYS_MS: Long = 30L * 24L * 60L * 60L * 1000L
     }
 }

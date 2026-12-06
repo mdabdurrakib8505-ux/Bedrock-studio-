@@ -21,6 +21,7 @@ import com.example.data.history.VersionHistoryManager
 import com.example.data.validation.AddonValidator
 import com.example.data.workspace.ProjectWorkspaceManager
 import com.example.feature.editor.CodeIntelligence
+import com.example.feature.graph.DependencyGraphEngine
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
@@ -48,8 +49,29 @@ class AgentOrchestrator @Inject constructor(
     private val historyManager: VersionHistoryManager,
     private val gitHubRepository: GitHubRepository,
     private val codeIntelligence: CodeIntelligence,
-    private val json: Json
+    private val json: Json,
+    private val dependencyGraphEngine: DependencyGraphEngine
 ) {
+
+    constructor(
+        llmClient: ProviderLlmClient,
+        profileDao: ProviderProfileDao,
+        messageDao: AiMessageDao,
+        secretStore: SecretStore,
+        settingsDataStore: SettingsDataStore,
+        workspaceManager: ProjectWorkspaceManager,
+        archiveManager: AddonArchiveManager,
+        validator: AddonValidator,
+        historyManager: VersionHistoryManager,
+        gitHubRepository: GitHubRepository,
+        codeIntelligence: CodeIntelligence,
+        json: Json
+    ) : this(
+        llmClient, profileDao, messageDao, secretStore, settingsDataStore,
+        workspaceManager, archiveManager, validator, historyManager,
+        gitHubRepository, codeIntelligence, json,
+        DependencyGraphEngine(workspaceManager, json)
+    )
 
     val diagnosticsFlow: StateFlow<AiDiagnosticsState?> = llmClient.diagnosticsFlow
 
@@ -249,6 +271,12 @@ class AgentOrchestrator @Inject constructor(
             sb.append("PROJECT: ${project.name} (Target Minecraft ${project.targetMcVersion.displayName}, BP=${project.bpDirName}, RP=${project.rpDirName})\n")
             val files = workspaceManager.listFiles(project).filter { !it.isDirectory }.take(40)
             sb.append("FILES:\n").append(files.joinToString("\n") { "- ${it.relativePath}" }).append("\n")
+            runCatching {
+                val graph = dependencyGraphEngine.buildOrGetGraph(project)
+                if (graph.nodes.isNotEmpty()) {
+                    sb.append(dependencyGraphEngine.buildCompactAiSummary(graph)).append("\n")
+                }
+            }
         }
         if (!activeFilePath.isNullOrBlank() && activeFileContent != null) {
             sb.append("OPEN FILE ($activeFilePath):\n```\n")

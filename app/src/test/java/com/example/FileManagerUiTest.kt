@@ -51,7 +51,7 @@ class FileManagerUiTest {
         val workspace = ProjectWorkspaceManager(context, db.projectDao(), db.filePinDao(), settings, json)
         val validator = AddonValidator(json)
         val converter = VersionConverter(workspace, json)
-        val archive = AddonArchiveManager(context, workspace, validator, json)
+        val archive = AddonArchiveManager(context, workspace, validator, settings, json)
         val history = VersionHistoryManager(db.snapshotDao(), workspace, archive)
         val shared = StudioSharedState(workspace, settings)
         viewModel = ProjectsViewModel(workspace, archive, validator, converter, history, settings, shared)

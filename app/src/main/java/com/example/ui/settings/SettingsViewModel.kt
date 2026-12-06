@@ -6,14 +6,20 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.datastore.SettingsDataStore
 import com.example.core.model.AccentTheme
+import com.example.core.model.AddonProject
 import com.example.core.model.AiProviderProfile
 import com.example.core.model.AiProviderType
 import com.example.core.model.EditorTheme
 import com.example.core.model.MinecraftTargetVersion
 import com.example.core.model.StudioSettings
+import com.example.core.model.TrashEntry
+import com.example.core.model.ValidationSeverity
+import com.example.core.model.ValidationTargetMode
 import com.example.core.security.SecretStore
 import com.example.data.ai.AgentOrchestrator
+import com.example.data.validation.AddonValidator
 import com.example.data.workspace.ProjectWorkspaceManager
+import com.example.ui.StudioSharedState
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -32,7 +38,9 @@ class SettingsViewModel @Inject constructor(
     private val settingsDataStore: SettingsDataStore,
     private val orchestrator: AgentOrchestrator,
     private val secretStore: SecretStore,
-    private val workspaceManager: ProjectWorkspaceManager
+    private val workspaceManager: ProjectWorkspaceManager,
+    private val validator: AddonValidator,
+    private val sharedState: StudioSharedState
 ) : ViewModel() {
 
     val settingsFlow: StateFlow<StudioSettings> = settingsDataStore.settingsFlow.stateIn(
@@ -44,6 +52,10 @@ class SettingsViewModel @Inject constructor(
     val profilesFlow: StateFlow<List<AiProviderProfile>> = orchestrator.observeProfiles().stateIn(
         viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList()
     )
+    val activeProjectFlow: StateFlow<AddonProject?> = sharedState.activeProjectFlow.stateIn(
+        viewModelScope, SharingStarted.WhileSubscribed(5000), null
+    )
+    val trashItemsFlow: StateFlow<List<TrashEntry>> = workspaceManager.trashItemsFlow
     val storageStatsFlow: StateFlow<Pair<Int, Long>> = workspaceManager.observeProjects()
         .map { list -> list.size to workspaceManager.calculateStorageBytes(workspaceManager.projectsRootDir) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0 to 0L)
@@ -65,6 +77,9 @@ class SettingsViewModel @Inject constructor(
     val fetchModelsError: StateFlow<String?> = _fetchModelsError.asStateFlow()
     private val _testStatus = MutableStateFlow<String?>(null)
     val testStatus: StateFlow<String?> = _testStatus.asStateFlow()
+
+    fun getKnownValidationVersions(): List<String> = validator.getKnownVersions()
+    fun getLatestValidationVersion(): String = validator.getLatestKnownVersion()
 
     fun hasKey(profile: AiProviderProfile): Boolean = orchestrator.hasRequiredApiKey(profile)
     fun hasGitHubToken(): Boolean = !secretStore.getGitHubToken().isNullOrBlank()
@@ -91,13 +106,62 @@ class SettingsViewModel @Inject constructor(
     fun setOnboardingCompleted(done: Boolean) = viewModelScope.launch { settingsDataStore.setOnboardingCompleted(done) }
     fun saveKeybinding(action: String, combo: String) = viewModelScope.launch { settingsDataStore.saveKeybinding(action, combo) }
 
+    // Validation & per-rule settings
+    fun setValidationMode(mode: ValidationTargetMode) = viewModelScope.launch {
+        settingsDataStore.setValidationMode(mode)
+        _statusMessage.value = "Validation target set to ${mode.label}"
+    }
+
+    fun setPinnedValidationVersion(ver: String) = viewModelScope.launch {
+        settingsDataStore.setPinnedValidationVersion(ver)
+        settingsDataStore.setValidationMode(ValidationTargetMode.PINNED)
+        _statusMessage.value = "Pinned validation target to MC $ver"
+    }
+
+    fun setProjectValidationOverride(projectId: String, mode: ValidationTargetMode?, pinnedVer: String?) = viewModelScope.launch {
+        settingsDataStore.updateProjectValidationOverride(projectId) { prev ->
+            prev.copy(validationModeOverride = mode, pinnedVersionOverride = pinnedVer)
+        }
+        _statusMessage.value = "Updated project validation target"
+    }
+
+    fun setRuleSeverityOverride(ruleCode: String, severity: ValidationSeverity?) = viewModelScope.launch {
+        settingsDataStore.setRuleSeverityOverride(ruleCode, severity)
+    }
+
+    fun setRuleIgnoredEverywhere(ruleCode: String, ignored: Boolean) = viewModelScope.launch {
+        settingsDataStore.setRuleIgnoredEverywhere(ruleCode, ignored)
+    }
+
+    fun clearActiveProjectIgnoredRules(projectId: String) = viewModelScope.launch {
+        settingsDataStore.updateProjectValidationOverride(projectId) { prev ->
+            prev.copy(ignoredRuleCodes = emptySet())
+        }
+        _statusMessage.value = "Cleared per-project ignored validation rules"
+    }
+
+    // 30-day Trash management
+    fun restoreFromTrash(trashId: String) = viewModelScope.launch {
+        val restored = workspaceManager.restoreFromTrash(trashId)
+        _statusMessage.value = if (restored != null) "Restored '${restored.name}' from Trash" else "Trash entry not found"
+    }
+
+    fun deleteTrashItemPermanently(trashId: String) = viewModelScope.launch {
+        workspaceManager.permanentlyDeleteTrashItem(trashId)
+        _statusMessage.value = "Permanently deleted item from Trash"
+    }
+
+    fun emptyTrash() = viewModelScope.launch {
+        val count = workspaceManager.emptyTrash()
+        _statusMessage.value = "Emptied Trash ($count item(s) permanently deleted)"
+    }
+
     fun toggleToolbarAction(action: String) = viewModelScope.launch {
         val current = settingsFlow.value.showToolbarActions
         val next = if (action in current) current - action else current + action
         settingsDataStore.setToolbarActions(next)
     }
 
-    // AI Model Manager controls inside Settings
     fun openModelEditor(profile: AiProviderProfile?) {
         _editingProfile.value = profile ?: AiProviderProfile(
             id = "prof_${UUID.randomUUID().toString().take(6)}",

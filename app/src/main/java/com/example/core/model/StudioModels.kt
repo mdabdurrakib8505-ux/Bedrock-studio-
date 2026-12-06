@@ -43,7 +43,7 @@ enum class FileType {
             if (isDirectory) return FOLDER
             val lower = name.lowercase()
             return when {
-                lower.endsWith(".geo.json") || lower.endsWith(".bbmodel") -> MODEL
+                lower.endsWith(".geo.json") || lower.endsWith(".bbmodel") || lower.endsWith(".geo.zip") -> MODEL
                 lower.endsWith(".json") || lower.endsWith(".material") -> JSON
                 lower.endsWith(".js") || lower.endsWith(".ts") || lower.endsWith(".mjs") -> SCRIPT
                 lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".tga") -> IMAGE
@@ -59,6 +59,12 @@ enum class FileType {
 
 enum class PackSide { BP, RP, ROOT }
 
+enum class ValidationTargetMode(val label: String) {
+    AUTO("Auto (Project)"),
+    LATEST("Latest"),
+    PINNED("Pinned")
+}
+
 data class AddonProject(
     val id: String,
     val name: String,
@@ -72,7 +78,33 @@ data class AddonProject(
     val linkedBranch: String? = null,
     val lastSyncedSha: String? = null,
     val updatedAt: Long = System.currentTimeMillis(),
-    val storageBytes: Long = 0L
+    val storageBytes: Long = 0L,
+    val detectedVersionLabel: String? = null,
+    val validationModeOverride: ValidationTargetMode? = null,
+    val pinnedVersionOverride: String? = null,
+    val ignoredRuleCodes: Set<String> = emptySet()
+)
+
+@Serializable
+data class TrashEntry(
+    val trashId: String,
+    val projectId: String,
+    val name: String,
+    val description: String,
+    val bpDirName: String,
+    val rpDirName: String,
+    val targetMcVersion: String,
+    val originalRootPath: String,
+    val trashDirPath: String,
+    val deletedAt: Long,
+    val expiresAt: Long,
+    val sizeBytes: Long,
+    val fileCount: Int,
+    val includesExtras: Boolean,
+    val linkedRepoOwner: String? = null,
+    val linkedRepoName: String? = null,
+    val linkedBranch: String? = null,
+    val lastSyncedSha: String? = null
 )
 
 data class FileNode(
@@ -153,6 +185,15 @@ data class ImportConflict(
     val incomingSize: Long
 )
 
+data class ImportDiagnosticGroup(
+    val ruleCode: String,
+    val severity: ValidationSeverity,
+    val summary: String,
+    val items: List<ValidationIssue>
+) {
+    val count: Int get() = items.size
+}
+
 data class ImportReport(
     val projectId: String,
     val projectName: String,
@@ -161,13 +202,27 @@ data class ImportReport(
     val importedFilesCount: Int,
     val skippedFilesCount: Int,
     val warnings: List<String>,
-    val missingFiles: List<String>
+    val missingFiles: List<String>,
+    val detectedVersionLabel: String = "Auto",
+    val bpPackName: String? = null,
+    val rpPackName: String? = null,
+    val uuidHealthy: Boolean = true,
+    val entityCount: Int = 0,
+    val modelCount: Int = 0,
+    val textureCount: Int = 0,
+    val scriptCount: Int = 0,
+    val soundCount: Int = 0,
+    val contentCounts: Map<String, Int> = emptyMap(),
+    val issues: List<ValidationIssue> = emptyList(),
+    val diagnosticGroups: List<ImportDiagnosticGroup> = emptyList(),
+    val hasActionableProblems: Boolean = false
 )
 
 data class ArchiveProgress(
     val processedEntries: Int,
     val processedBytes: Long,
-    val currentFile: String
+    val currentFile: String,
+    val phase: String = "Unpacking"
 )
 
 enum class EditorTheme(val label: String) {
@@ -333,6 +388,11 @@ data class ModelCube(
     val faceUvs: Map<ModelFaceDirection, ModelUvFace>? = null
 )
 
+data class ModelLocator(
+    val name: String,
+    val position: List<Float>
+)
+
 data class ModelBone(
     val name: String,
     val parent: String? = null,
@@ -343,6 +403,8 @@ data class ModelBone(
     val inflate: Float = 0f,
     val neverRender: Boolean = false,
     val cubes: List<ModelCube> = emptyList(),
+    val polyCount: Int = 0,
+    val locators: List<ModelLocator> = emptyList(),
     val jsonLine: Int = 1
 )
 
@@ -403,6 +465,10 @@ data class StudioSettings(
     val autoFallbackModelEnabled: Boolean = true,
     val showPerformanceHud: Boolean = false,
     val targetMinecraftVersion: MinecraftTargetVersion = MinecraftTargetVersion.MC_1_21_0,
+    val validationMode: ValidationTargetMode = ValidationTargetMode.AUTO,
+    val pinnedValidationVersion: String = "1.21.0",
+    val ruleSeverityOverrides: Map<String, ValidationSeverity> = emptyMap(),
+    val ignoredRulesEverywhere: Set<String> = emptySet(),
     val languageCode: String = "en",
     val telemetryEnabled: Boolean = false,
     val onboardingCompleted: Boolean = false,

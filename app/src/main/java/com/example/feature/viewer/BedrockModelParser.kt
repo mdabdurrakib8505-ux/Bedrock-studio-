@@ -18,8 +18,11 @@ data class ModelParseResult(
     val availableGeometries: List<String> = emptyList(),
     val selectedGeometryId: String? = null,
     val totalCubesInSource: Int = 0,
+    val totalPolysInSource: Int = 0,
+    val locatorsCount: Int = 0,
     val recommendSimplified: Boolean = false,
     val warnings: List<String> = emptyList(),
+    val diagnosticsNote: String = "",
     val errorMessage: String? = null,
     val errorLine: Int = 1
 )
@@ -93,8 +96,11 @@ class BedrockModelParser @Inject constructor(
         availableGeometries = availableGeometries,
         selectedGeometryId = selectedGeometryId,
         totalCubesInSource = totalCubesInSource,
+        totalPolysInSource = totalPolysInSource,
+        locatorsCount = locatorsCount,
         recommendSimplified = recommendSimplified,
         warnings = warnings,
+        diagnosticsNote = diagnosticsNote,
         errorMessage = errorMessage,
         errorLine = errorLine
     )

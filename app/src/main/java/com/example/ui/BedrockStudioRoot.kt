@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -40,6 +42,8 @@ import androidx.compose.material.icons.outlined.ViewInAr
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -54,6 +58,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -68,7 +73,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -76,6 +81,7 @@ import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import com.example.core.model.ValidationTargetMode
 import com.example.core.security.CrashHandler
 import com.example.ui.ai.AiScreen
 import com.example.ui.editor.EditorScreen
@@ -112,7 +118,7 @@ private val studioTabs = listOf(
     NavTab("settings", "Settings", Icons.Filled.Settings, Icons.Outlined.Settings, SettingsRoute)
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun BedrockStudioRoot(
     sharedState: StudioSharedState,
@@ -127,6 +133,7 @@ fun BedrockStudioRoot(
     val projectsState by projectsViewModel.uiState.collectAsStateWithLifecycle()
     val haptics = LocalHapticFeedback.current
     var showCommandPalette by remember { mutableStateOf(false) }
+    var showTargetSwitcher by remember { mutableStateOf(false) }
     var crashReport by remember { mutableStateOf(CrashHandler.readLastCrashReport(context)) }
     var onboardingStep by remember { mutableIntStateOf(0) }
 
@@ -152,11 +159,29 @@ fun BedrockStudioRoot(
                     title = {
                         Column {
                             Text("Bedrock Studio", style = MaterialTheme.typography.titleLarge)
-                            projectsState.activeProject?.let {
+                            projectsState.activeProject?.let { proj ->
+                                val mode = proj.validationModeOverride ?: settings.validationMode
+                                val badge = when (mode) {
+                                    ValidationTargetMode.AUTO -> {
+                                        val det = proj.detectedVersionLabel ?: proj.targetMcVersion.displayName
+                                        "Auto ($det)"
+                                    }
+                                    ValidationTargetMode.LATEST -> "Latest (${settingsViewModel.getLatestValidationVersion()})"
+                                    ValidationTargetMode.PINNED -> {
+                                        val pin = proj.pinnedVersionOverride ?: settings.pinnedValidationVersion
+                                        "Pinned $pin"
+                                    }
+                                }
                                 Text(
-                                    "${it.name} • MC ${it.targetMcVersion.displayName}",
+                                    text = "${proj.name} • $badge",
                                     style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier
+                                        .clickable { showTargetSwitcher = true }
+                                        .padding(vertical = 2.dp)
+                                        .testTag("top_bar_target_subtitle")
                                 )
                             }
                         }
@@ -260,6 +285,76 @@ fun BedrockStudioRoot(
         }
     }
 
+    if (showTargetSwitcher && projectsState.activeProject != null) {
+        val proj = projectsState.activeProject!!
+        val knownVersions = remember { settingsViewModel.getKnownValidationVersions() }
+        val activeMode = proj.validationModeOverride ?: settings.validationMode
+        val activePinned = proj.pinnedVersionOverride ?: settings.pinnedValidationVersion
+
+        AlertDialog(
+            onDismissRequest = { showTargetSwitcher = false },
+            title = { Text("Validation Target Version") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(
+                        "Project: ${proj.name}",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    Text(
+                        "Auto mode detects '${proj.detectedVersionLabel ?: proj.targetMcVersion.displayName}' from manifests and add-on files.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ValidationTargetMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = activeMode == mode,
+                                onClick = {
+                                    settingsViewModel.setProjectValidationOverride(
+                                        proj.id,
+                                        mode,
+                                        if (mode == ValidationTargetMode.PINNED) activePinned else null
+                                    )
+                                },
+                                label = { Text(mode.label) }
+                            )
+                        }
+                    }
+                    if (activeMode == ValidationTargetMode.PINNED) {
+                        HorizontalDivider()
+                        Text("Pin Version for ${proj.name}", style = MaterialTheme.typography.labelMedium)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            knownVersions.forEach { v ->
+                                FilterChip(
+                                    selected = activePinned == v,
+                                    onClick = {
+                                        settingsViewModel.setProjectValidationOverride(proj.id, ValidationTargetMode.PINNED, v)
+                                    },
+                                    label = { Text(v) }
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showTargetSwitcher = false
+                    projectsViewModel.runValidation()
+                }) { Text("Apply & Validate") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        showTargetSwitcher = false
+                        sharedState.navigateToTab("settings")
+                    }) { Text("Validation Settings") }
+                    TextButton(onClick = { showTargetSwitcher = false }) { Text("Close") }
+                }
+            }
+        )
+    }
+
     if (showCommandPalette) {
         var cmdQuery by remember { mutableStateOf("") }
         val activeProj = projectsState.activeProject
@@ -271,6 +366,17 @@ fun BedrockStudioRoot(
         val tabCommands = studioTabs.map { tab ->
             Triple("Go to ${tab.label}", "Tab") { sharedState.navigateToTab(tab.routeKey) }
         }
+        val studioFeatureCommands = listOfNotNull(
+            Triple("Models: 3D Viewer", "Models") { sharedState.openModelsSubMode("VIEWER") },
+            Triple("Models: Entity Preview", "Models") { sharedState.openModelsSubMode("ENTITY") },
+            Triple("Models: Molang Playground", "Models") { sharedState.openModelsSubMode("MOLANG") },
+            Triple("Models: Dependency Graph", "Models") { sharedState.openModelsSubMode("GRAPH") },
+            activeProj?.let { proj ->
+                Triple("Projects: Project Overview (${proj.name})", "Project") {
+                    sharedState.openProjectOverview(proj.id)
+                }
+            }
+        )
         val aiCommands = listOf(
             Triple("AI: Explain Active File", keybindings["ai_assist"] ?: "Ctrl+K") {
                 sharedState.triggerEditorAiAction("Explain", "Explain this file concisely.")
@@ -291,12 +397,12 @@ fun BedrockStudioRoot(
                 sharedState.triggerTaskRunner()
             }
         )
-        val allCommands = (aiCommands + tabCommands + fileCommands)
+        val allCommands = (studioFeatureCommands + aiCommands + tabCommands + fileCommands)
             .map { cmd -> cmd to fuzzyMatchScore(cmdQuery, cmd.first) }
-            .filter { (cmd, score) -> cmdQuery.isBlank() || score > 0 }
+            .filter { (_, score) -> cmdQuery.isBlank() || score > 0 }
             .sortedByDescending { it.second }
             .map { it.first }
-            .take(30)
+            .take(35)
 
         AlertDialog(
             onDismissRequest = { showCommandPalette = false },
@@ -306,15 +412,16 @@ fun BedrockStudioRoot(
                     OutlinedTextField(
                         value = cmdQuery,
                         onValueChange = { cmdQuery = it },
-                        placeholder = { Text("Fuzzy search files, AI actions, tabs...") },
+                        placeholder = { Text("Search Entity Preview, Molang, Graph, files, AI...") },
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true
                     )
-                    LazyColumn(modifier = Modifier.height(250.dp)) {
+                    LazyColumn(modifier = Modifier.height(260.dp)) {
                         items(allCommands) { (label, badge, action) ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
                                     .clickable {
                                         action()
                                         showCommandPalette = false

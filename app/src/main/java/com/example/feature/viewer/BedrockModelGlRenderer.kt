@@ -46,10 +46,15 @@ data class ViewerStatsSnapshot(
     val parseBakeMs: Long = 0L,
     val drawCalls: Int = 0,
     val cubeCount: Int = 0,
+    val polyCount: Int = 0,
+    val locatorCount: Int = 0,
     val vertexCount: Int = 0,
+    val triangleCount: Int = 0,
     val boneCount: Int = 0,
     val textureWidth: Int = 0,
     val textureHeight: Int = 0,
+    val downsampledInfo: String? = null,
+    val boundsSpanText: String = "0×0×0",
     val nativeGpuMb: Float = 0f,
     val heapUsedMb: Float = 0f,
     val gpuSkinningActive: Boolean = true,
@@ -64,10 +69,10 @@ data class DecodedTexturePayload(
 
 /**
  * High-performance OpenGL ES 3.0 Bedrock renderer using:
- * - Single batched VBO + 32-bit EBO (`GL_UNSIGNED_INT`) for 1 triangle draw call across 25,000+ cubes
+ * - Single batched VBO + 32-bit EBO (`GL_UNSIGNED_INT`) for 1 triangle draw call across cubes & poly_mesh
  * - `GL_RGBA32F` bone-matrix texture + `texelFetch` GPU skinning (plus CPU fallback)
- * - Exact box-UV cross & per-face UV rendering with `GL_NEAREST`, `GL_CLAMP_TO_EDGE`, cutout alpha & lighting
- * - Retained texture reloader so Android background/EGL context loss automatically re-uploads textures
+ * - Exact box-UV cross, per-face UV, and poly_mesh UV rendering with optional mipmaps & cutout alpha
+ * - Adaptive bounding-sphere camera framing, near/far planes, ground grid, and 3D bone locators
  */
 class BedrockModelGlRenderer(
     private val onGlError: (String?) -> Unit = {},
@@ -80,6 +85,8 @@ class BedrockModelGlRenderer(
     @Volatile var alphaCutout: Boolean = true
     @Volatile var showGrid: Boolean = true
     @Volatile var showSteveReference: Boolean = false
+    @Volatile var showLocators: Boolean = true
+    @Volatile var useMipmaps: Boolean = false
     @Volatile var wireframeOverlay: Boolean = false
 
     @Volatile var selectedBoneIndex: Int = -1
@@ -98,6 +105,18 @@ class BedrockModelGlRenderer(
     @Volatile var animationTimeSec: Float = 0f
     @Volatile var pendingScreenshotCallback: ((Bitmap) -> Unit)? = null
 
+    @Volatile var modelRadius: Float = 18f
+        private set
+
+    val minZoomDistance: Float
+        get() = (modelRadius * 0.14f).coerceIn(0.15f, 8f)
+
+    val maxZoomDistance: Float
+        get() = (modelRadius * 14f).coerceAtLeast(240f)
+
+    val panSensitivity: Float
+        get() = (distance * 0.002f).coerceAtLeast(0.004f)
+
     private val pendingMesh = AtomicReference<BakedModelMesh?>(null)
     private var uploadedMesh: BakedModelMesh? = null
     private var meshNeedsUpload = false
@@ -105,6 +124,7 @@ class BedrockModelGlRenderer(
     @Volatile private var textureReloadProvider: ((maxTexDim: Int) -> DecodedTexturePayload?)? = null
     @Volatile private var textureDirty = false
     @Volatile private var clearTextureRequested = false
+    private var lastAppliedMipmaps = false
 
     private val molangContext = MolangContext()
 
@@ -120,8 +140,12 @@ class BedrockModelGlRenderer(
     private var boneColorTexId = 0
     private var gridVbo = 0
     private var gridVertexCount = 0
+    private var gridDirty = true
+    private var currentGridExtent = 16
     private var steveVbo = 0
     private var steveVertexCount = 0
+    private var locatorVbo = 0
+    private var locatorVertexCount = 0
 
     // Shader uniform locations (modelProgram)
     private var uVpLoc = -1
@@ -146,6 +170,7 @@ class BedrockModelGlRenderer(
     private var hasTexture = false
     private var uploadedTexWidth = 0
     private var uploadedTexHeight = 0
+    private var downsampledNotice: String? = null
     private var maxGlTextureSize = 2048
     private var gpuSkinningSupported = true
 
@@ -175,31 +200,45 @@ class BedrockModelGlRenderer(
     fun setBakedMesh(mesh: BakedModelMesh?, resetCamera: Boolean = false) {
         pendingMesh.set(mesh)
         meshNeedsUpload = true
-        if (mesh != null && resetCamera) {
-            fitCameraToBounds(mesh)
+        if (mesh != null) {
+            updateBoundsRadius(mesh)
+            if (resetCamera) {
+                fitCameraToBounds(mesh)
+            }
         }
     }
 
-    fun fitCameraToBounds(mesh: BakedModelMesh? = uploadedMesh ?: pendingMesh.get()) {
-        if (mesh == null || mesh.cubeCount == 0) {
-            yawDeg = 35f; pitchDeg = 22f; distance = 38f
-            targetX = 0f; targetY = 10f; targetZ = 0f
-            velYaw = 0f; velPitch = 0f
+    private fun updateBoundsRadius(mesh: BakedModelMesh) {
+        if (mesh.primitiveCount <= 0) {
+            modelRadius = 18f
+            gridDirty = true
             return
         }
         val min = mesh.boundingMin
         val max = mesh.boundingMax
-        val cx = (min[0] + max[0]) * 0.5f
-        val cy = (min[1] + max[1]) * 0.5f
-        val cz = (min[2] + max[2]) * 0.5f
-        val dx = (max[0] - min[0]).coerceAtLeast(4f)
-        val dy = (max[1] - min[1]).coerceAtLeast(4f)
-        val dz = (max[2] - min[2]).coerceAtLeast(4f)
-        val radius = sqrt(dx * dx + dy * dy + dz * dz) * 0.5f
-        targetX = cx
-        targetY = cy
-        targetZ = cz
-        distance = (radius * 2.6f).coerceIn(10f, 320f)
+        val dx = (max[0] - min[0]).coerceAtLeast(0.25f)
+        val dy = (max[1] - min[1]).coerceAtLeast(0.25f)
+        val dz = (max[2] - min[2]).coerceAtLeast(0.25f)
+        modelRadius = (sqrt(dx * dx + dy * dy + dz * dz) * 0.5f).coerceAtLeast(0.25f)
+        gridDirty = true
+    }
+
+    fun fitCameraToBounds(mesh: BakedModelMesh? = uploadedMesh ?: pendingMesh.get()) {
+        if (mesh == null || mesh.primitiveCount == 0) {
+            modelRadius = 18f
+            yawDeg = 35f; pitchDeg = 22f; distance = 38f
+            targetX = 0f; targetY = 10f; targetZ = 0f
+            velYaw = 0f; velPitch = 0f
+            gridDirty = true
+            return
+        }
+        updateBoundsRadius(mesh)
+        val min = mesh.boundingMin
+        val max = mesh.boundingMax
+        targetX = (min[0] + max[0]) * 0.5f
+        targetY = (min[1] + max[1]) * 0.5f
+        targetZ = (min[2] + max[2]) * 0.5f
+        distance = (modelRadius * 2.5f).coerceIn(minZoomDistance, maxZoomDistance)
         yawDeg = 35f
         pitchDeg = 20f
         velYaw = 0f
@@ -244,7 +283,7 @@ class BedrockModelGlRenderer(
         var bestDistSq = 95f * 95f // 95px forgiving touch radius around projected bone center/corners
 
         for (b in mesh.bones) {
-            if (b.neverRender || b.cubeCount == 0) continue
+            if (b.neverRender || (b.cubeCount == 0 && b.polyCount == 0)) continue
             val mOff = b.index * 16
             if (mOff + 15 >= matrices.size) continue
             // Hidden bones have zeroed matrices
@@ -330,15 +369,17 @@ class BedrockModelGlRenderer(
         GLES30.glGenVertexArrays(1, vaoArr, 0)
         vao = vaoArr[0]
 
-        val bufs = IntArray(5)
-        GLES30.glGenBuffers(5, bufs, 0)
+        val bufs = IntArray(6)
+        GLES30.glGenBuffers(6, bufs, 0)
         vbo = bufs[0]
         triEbo = bufs[1]
         edgeEbo = bufs[2]
         gridVbo = bufs[3]
         steveVbo = bufs[4]
+        locatorVbo = bufs[5]
 
         uploadStaticHelpers()
+        gridDirty = true
 
         // Mark mesh + texture dirty so backgrounding / EGL context recreation cleanly re-uploads both
         if (pendingMesh.get() != null || uploadedMesh != null) {
@@ -355,8 +396,14 @@ class BedrockModelGlRenderer(
         viewportW = width.coerceAtLeast(1)
         viewportH = height.coerceAtLeast(1)
         GLES30.glViewport(0, 0, viewportW, viewportH)
-        val ratio = viewportW.toFloat() / viewportH.toFloat()
-        Matrix.perspectiveM(projMatrix, 0, 45f, ratio, 0.25f, 800f)
+        updateProjectionMatrix()
+    }
+
+    private fun updateProjectionMatrix() {
+        val ratio = viewportW.toFloat() / viewportH.toFloat().coerceAtLeast(1f)
+        val farPlane = maxOf(800f, modelRadius * 18f, distance * 6f)
+        val nearPlane = (farPlane / 3000f).coerceIn(0.05f, 2.0f)
+        Matrix.perspectiveM(projMatrix, 0, 45f, ratio, nearPlane, farPlane)
     }
 
     override fun onDrawFrame(gl: GL10?) {
@@ -385,16 +432,22 @@ class BedrockModelGlRenderer(
             }
         }
 
+        if (gridDirty) {
+            uploadDynamicGrid()
+            gridDirty = false
+        }
+
         // Upload or clear texture cleanly & recycle Bitmap immediately after texImage2D
         if (clearTextureRequested) {
             clearTextureRequested = false
             hasTexture = false
             uploadedTexWidth = 0
             uploadedTexHeight = 0
-        } else if (textureDirty) {
+            downsampledNotice = null
+        } else if (textureDirty || (hasTexture && lastAppliedMipmaps != useMipmaps)) {
             textureDirty = false
             val payload = runCatching {
-                textureReloadProvider?.invoke(min(2048, maxGlTextureSize))
+                textureReloadProvider?.invoke(min(4096, maxGlTextureSize))
             }.getOrNull()
             if (payload != null) {
                 uploadTextureBitmap(payload)
@@ -402,10 +455,12 @@ class BedrockModelGlRenderer(
                 hasTexture = false
                 uploadedTexWidth = 0
                 uploadedTexHeight = 0
+                downsampledNotice = null
             }
         }
 
-        // Camera matrices
+        // Camera matrices with adaptive near/far clipping
+        updateProjectionMatrix()
         val radYaw = Math.toRadians(yawDeg.toDouble())
         val radPitch = Math.toRadians(pitchDeg.toDouble())
         val eyeX = targetX + (distance * cos(radPitch) * sin(radYaw)).toFloat()
@@ -519,6 +574,14 @@ class BedrockModelGlRenderer(
                 GLES30.glBindVertexArray(0)
                 drawCallsThisFrame++
             }
+
+            // 3D bone locator cross markers (skinned in world space via lineProgram)
+            if (showLocators && locatorVertexCount > 0) {
+                GLES30.glDisable(GLES30.GL_DEPTH_TEST)
+                drawSkinnedLocators(useGpuSkin)
+                GLES30.glEnable(GLES30.GL_DEPTH_TEST)
+                drawCallsThisFrame++
+            }
         }
 
         lastDrawCalls = drawCallsThisFrame
@@ -550,16 +613,29 @@ class BedrockModelGlRenderer(
         val heapMb = (rt.totalMemory() - rt.freeMemory()) / (1024f * 1024f)
         val texMemBytes = uploadedTexWidth.toLong() * uploadedTexHeight.toLong() * 4L
         val nativeMb = ((m?.nativeBytesEstimate ?: 0L) + texMemBytes) / (1024f * 1024f)
+        val spanText = if (m != null && m.primitiveCount > 0) {
+            val sx = (m.boundingMax[0] - m.boundingMin[0]).toInt()
+            val sy = (m.boundingMax[1] - m.boundingMin[1]).toInt()
+            val sz = (m.boundingMax[2] - m.boundingMin[2]).toInt()
+            "${sx}×${sy}×${sz}"
+        } else {
+            "0×0×0"
+        }
         onStatsUpdate(
             ViewerStatsSnapshot(
                 fps = currentFps,
                 parseBakeMs = m?.parseBakeMs ?: 0L,
                 drawCalls = lastDrawCalls,
                 cubeCount = m?.cubeCount ?: 0,
+                polyCount = m?.polyCount ?: 0,
+                locatorCount = m?.locators?.size ?: 0,
                 vertexCount = m?.vertexCount ?: 0,
+                triangleCount = (m?.triangleIndexCount ?: 0) / 3,
                 boneCount = m?.boneCount ?: 0,
                 textureWidth = uploadedTexWidth,
                 textureHeight = uploadedTexHeight,
+                downsampledInfo = downsampledNotice,
+                boundsSpanText = spanText,
                 nativeGpuMb = nativeMb,
                 heapUsedMb = heapMb,
                 gpuSkinningActive = gpuSkinningSupported,
@@ -650,6 +726,37 @@ class BedrockModelGlRenderer(
         GLES30.glBufferData(GLES30.GL_ELEMENT_ARRAY_BUFFER, mesh.edgeIndexCount * 4, eBuf, GLES30.GL_STATIC_DRAW)
 
         GLES30.glBindVertexArray(0)
+
+        // Upload skinned 3D locator cross vertices: 6 vertices per locator (X/Y/Z axis ticks)
+        // Format: [x, y, z, boneIdx] (4 floats = 16 bytes)
+        val locs = mesh.locators
+        if (locs.isEmpty()) {
+            locatorVertexCount = 0
+        } else {
+            val tick = (modelRadius * 0.045f).coerceIn(0.45f, 5.5f)
+            val lData = FloatArray(locs.size * 6 * 4)
+            var p = 0
+            for (loc in locs) {
+                val b = loc.boneIndex.toFloat()
+                // X axis tick
+                lData[p++] = loc.x - tick; lData[p++] = loc.y; lData[p++] = loc.z; lData[p++] = b
+                lData[p++] = loc.x + tick; lData[p++] = loc.y; lData[p++] = loc.z; lData[p++] = b
+                // Y axis tick
+                lData[p++] = loc.x; lData[p++] = loc.y - tick; lData[p++] = loc.z; lData[p++] = b
+                lData[p++] = loc.x; lData[p++] = loc.y + tick; lData[p++] = loc.z; lData[p++] = b
+                // Z axis tick
+                lData[p++] = loc.x; lData[p++] = loc.y; lData[p++] = loc.z - tick; lData[p++] = b
+                lData[p++] = loc.x; lData[p++] = loc.y; lData[p++] = loc.z + tick; lData[p++] = b
+            }
+            locatorVertexCount = locs.size * 6
+            val lBuf = ByteBuffer.allocateDirect(lData.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
+                put(lData); position(0)
+            }
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, locatorVbo)
+            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, lData.size * 4, lBuf, GLES30.GL_STATIC_DRAW)
+            GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+        }
+
         checkGlError("uploadMeshBuffers")
         pushStatsSnapshot(System.nanoTime())
     }
@@ -687,16 +794,30 @@ class BedrockModelGlRenderer(
 
     private fun uploadTextureBitmap(payload: DecodedTexturePayload) {
         val bmp = payload.bitmap
+        val mip = useMipmaps
+        lastAppliedMipmaps = mip
         try {
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, modelTextureId)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+            GLES30.glTexParameteri(
+                GLES30.GL_TEXTURE_2D,
+                GLES30.GL_TEXTURE_MIN_FILTER,
+                if (mip) GLES30.GL_NEAREST_MIPMAP_LINEAR else GLES30.GL_NEAREST
+            )
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
             GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bmp, 0)
+            if (mip) {
+                GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
+            }
             hasTexture = true
-            uploadedTexWidth = payload.sourceWidth
-            uploadedTexHeight = payload.sourceHeight
+            uploadedTexWidth = bmp.width
+            uploadedTexHeight = bmp.height
+            downsampledNotice = if (bmp.width < payload.sourceWidth || bmp.height < payload.sourceHeight) {
+                "Downsampled ${payload.sourceWidth}×${payload.sourceHeight} → ${bmp.width}×${bmp.height} for GPU budget"
+            } else {
+                null
+            }
             checkGlError("uploadTextureBitmap")
         } finally {
             if (!bmp.isRecycled) bmp.recycle()
@@ -704,15 +825,22 @@ class BedrockModelGlRenderer(
         pushStatsSnapshot(System.nanoTime())
     }
 
-    private fun uploadStaticHelpers() {
-        // Grid lines buffer
-        val gridList = ArrayList<Float>(4 * 9 * 6)
-        for (i in -16..16 step 4) {
+    private fun uploadDynamicGrid() {
+        val (extent, step) = when {
+            modelRadius <= 24f -> 16 to 4
+            modelRadius <= 72f -> 64 to 16
+            modelRadius <= 180f -> 160 to 32
+            else -> 288 to 48
+        }
+        currentGridExtent = extent
+        val gridList = ArrayList<Float>((extent / step * 2 + 1) * 12)
+        for (i in -extent..extent step step) {
             val f = i.toFloat()
-            gridList += f; gridList += 0f; gridList += -16f
-            gridList += f; gridList += 0f; gridList += 16f
-            gridList += -16f; gridList += 0f; gridList += f
-            gridList += 16f; gridList += 0f; gridList += f
+            val ef = extent.toFloat()
+            gridList += f; gridList += 0f; gridList += -ef
+            gridList += f; gridList += 0f; gridList += ef
+            gridList += -ef; gridList += 0f; gridList += f
+            gridList += ef; gridList += 0f; gridList += f
         }
         val gArr = gridList.toFloatArray()
         gridVertexCount = gArr.size / 3
@@ -721,6 +849,11 @@ class BedrockModelGlRenderer(
         }
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, gridVbo)
         GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, gArr.size * 4, gBuf, GLES30.GL_STATIC_DRAW)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+    }
+
+    private fun uploadStaticHelpers() {
+        uploadDynamicGrid()
 
         // Steve scale reference wireframe (1.8m / 32px tall)
         val boxes = arrayOf(
@@ -770,6 +903,28 @@ class BedrockModelGlRenderer(
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
     }
 
+    private fun drawSkinnedLocators(useGpuSkin: Boolean) {
+        GLES30.glUseProgram(lineProgram)
+        GLES30.glUniformMatrix4fv(uLineVpLoc, 1, false, vpMatrix, 0)
+        GLES30.glUniform1i(uLineUseSkinLoc, if (useGpuSkin) 1 else 0)
+        GLES30.glUniform1i(uLineSelectedBoneLoc, selectedBoneIndex)
+        GLES30.glUniform4f(uLineColorLoc, 1.0f, 0.85f, 0.15f, 1.0f)
+        GLES30.glUniform4f(uLineHighlightColorLoc, 0.18f, 0.95f, 0.65f, 1.0f)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, boneTexId)
+        GLES30.glUniform1i(uLineBoneTexLoc, 1)
+
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, locatorVbo)
+        GLES30.glEnableVertexAttribArray(0)
+        GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, 16, 0)
+        GLES30.glDisableVertexAttribArray(1)
+        GLES30.glDisableVertexAttribArray(2)
+        GLES30.glEnableVertexAttribArray(3)
+        GLES30.glVertexAttribPointer(3, 1, GLES30.GL_FLOAT, false, 16, 12)
+        GLES30.glDrawArrays(GLES30.GL_LINES, 0, locatorVertexCount)
+        GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, 0)
+    }
+
     fun releaseGlResources() {
         val texArr = intArrayOf(modelTextureId, boneTexId, boneColorTexId).filter { it != 0 }.toIntArray()
         if (texArr.isNotEmpty()) GLES30.glDeleteTextures(texArr.size, texArr, 0)
@@ -779,9 +934,9 @@ class BedrockModelGlRenderer(
             GLES30.glDeleteVertexArrays(1, intArrayOf(vao), 0)
             vao = 0
         }
-        val bufArr = intArrayOf(vbo, triEbo, edgeEbo, gridVbo, steveVbo).filter { it != 0 }.toIntArray()
+        val bufArr = intArrayOf(vbo, triEbo, edgeEbo, gridVbo, steveVbo, locatorVbo).filter { it != 0 }.toIntArray()
         if (bufArr.isNotEmpty()) GLES30.glDeleteBuffers(bufArr.size, bufArr, 0)
-        vbo = 0; triEbo = 0; edgeEbo = 0; gridVbo = 0; steveVbo = 0
+        vbo = 0; triEbo = 0; edgeEbo = 0; gridVbo = 0; steveVbo = 0; locatorVbo = 0
 
         if (modelProgram != 0) { GLES30.glDeleteProgram(modelProgram); modelProgram = 0 }
         if (lineProgram != 0) { GLES30.glDeleteProgram(lineProgram); lineProgram = 0 }

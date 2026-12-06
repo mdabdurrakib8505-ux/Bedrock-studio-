@@ -9,9 +9,12 @@ import com.example.core.model.ModelBone
 import com.example.core.model.ModelCube
 import com.example.core.model.ModelFaceDirection
 import com.example.core.model.ModelGeometry
+import com.example.core.model.ModelLocator
 import com.example.core.model.ModelUvFace
 import com.example.core.model.MolangKeyframe
+import java.io.BufferedInputStream
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.File
 import java.io.FileInputStream
@@ -20,6 +23,7 @@ import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.Reader
 import java.io.StringReader
+import java.util.zip.ZipInputStream
 import kotlin.math.max
 
 data class StreamingModelResult(
@@ -28,8 +32,11 @@ data class StreamingModelResult(
     val availableGeometries: List<String> = emptyList(),
     val selectedGeometryId: String? = null,
     val totalCubesInSource: Int = 0,
+    val totalPolysInSource: Int = 0,
+    val locatorsCount: Int = 0,
     val recommendSimplified: Boolean = false,
     val warnings: List<String> = emptyList(),
+    val diagnosticsNote: String = "",
     val errorMessage: String? = null,
     val errorLine: Int = 1
 )
@@ -84,6 +91,7 @@ object StreamingModelLoader {
 
     const val MAX_FILE_BYTES: Long = 128L * 1024L * 1024L
     const val HARD_MAX_CUBES: Int = 65_000
+    const val HARD_MAX_POLYS: Int = 120_000
     const val SIMPLIFY_RECOMMEND_THRESHOLD: Int = 15_000
     const val UI_CUBE_META_CAP: Int = 5_000
 
@@ -101,12 +109,71 @@ object StreamingModelLoader {
                 errorMessage = "Model file exceeds ${MAX_FILE_BYTES / (1024 * 1024)} MB safety limit (${size / (1024 * 1024)} MB)."
             )
         }
+        if (file.name.endsWith(".zip", ignoreCase = true)) {
+            return parseArchivedGeoZip(file, targetGeometryId, simplifiedView)
+        }
         return FileInputStream(file).use { fis ->
             parseModelStream(
                 inputStream = fis,
                 targetGeometryId = targetGeometryId,
                 simplifiedView = simplifiedView,
                 isBbModelHint = file.name.endsWith(".bbmodel", ignoreCase = true)
+            )
+        }
+    }
+
+    private fun parseArchivedGeoZip(
+        file: File,
+        targetGeometryId: String?,
+        simplifiedView: Boolean
+    ): StreamingModelResult {
+        return runCatching {
+            ZipInputStream(BufferedInputStream(FileInputStream(file))).use { zis ->
+                var entry = zis.nextEntry
+                var chosenName: String? = null
+                var chosenJson: String? = null
+                while (entry != null) {
+                    val name = entry.name.replace('\\', '/')
+                    if (!entry.isDirectory && !name.contains("..") &&
+                        (name.endsWith(".geo.json", ignoreCase = true) || name.endsWith(".json", ignoreCase = true))
+                    ) {
+                        val baos = ByteArrayOutputStream()
+                        val buf = ByteArray(8192)
+                        var totalRead = 0L
+                        var n: Int
+                        while (zis.read(buf).also { n = it } > 0) {
+                            totalRead += n
+                            if (totalRead > 32L * 1024L * 1024L) break
+                            baos.write(buf, 0, n)
+                        }
+                        chosenName = name.substringAfterLast('/')
+                        chosenJson = baos.toString(Charsets.UTF_8.name())
+                        if (name.endsWith(".geo.json", ignoreCase = true)) break
+                    }
+                    zis.closeEntry()
+                    entry = zis.nextEntry
+                }
+                if (chosenJson == null) {
+                    StreamingModelResult(
+                        errorMessage = "No .geo.json model found inside ${file.name}."
+                    )
+                } else {
+                    val parsed = parseModelString(
+                        rawJson = chosenJson,
+                        targetGeometryId = targetGeometryId,
+                        simplifiedView = simplifiedView
+                    )
+                    val note = "Loaded inner geometry '$chosenName' from compressed .geo.zip archive."
+                    parsed.copy(
+                        diagnosticsNote = note,
+                        warnings = (parsed.warnings + note).distinct(),
+                        mesh = parsed.mesh?.copy(diagnosticsNote = note)
+                    )
+                }
+            }
+        }.getOrElse { t ->
+            StreamingModelResult(
+                errorMessage = "Failed to read archived model ${file.name}: ${t.message}"
             )
         }
     }
@@ -161,11 +228,13 @@ object StreamingModelLoader {
             var formatVersion = if (isBbModelHint) "bbmodel" else "1.12.0"
             var foundGeoKey = false
             var isBbModel = false
+            var detectedNonGeoType: String? = null
             val availableGeos = ArrayList<String>(4)
             var selectedMesh: BakedModelMesh? = null
             var selectedModelGeo: ModelGeometry? = null
             var selectedId: String? = null
             var totalCubesSeenInSelected = 0
+            var totalPolysSeenInSelected = 0
             var bbResW = 64
             var bbResH = 64
             var bbName = "bbmodel"
@@ -179,6 +248,10 @@ object StreamingModelLoader {
                 when {
                     key == "format_version" -> {
                         formatVersion = readScalarString(jr) ?: "1.12.0"
+                    }
+                    key == "minecraft:client_entity" || key == "minecraft:attachable" -> {
+                        detectedNonGeoType = key
+                        jr.skipValue()
                     }
                     key == "minecraft:geometry" -> {
                         foundGeoKey = true
@@ -205,6 +278,7 @@ object StreamingModelLoader {
                                         selectedModelGeo = peekRes.uiGeo
                                         selectedId = peekRes.identifier
                                         totalCubesSeenInSelected = peekRes.totalCubesInGeo
+                                        totalPolysSeenInSelected = peekRes.totalPolysInGeo
                                     }
                                     idx++
                                 } else {
@@ -222,7 +296,7 @@ object StreamingModelLoader {
                     key.startsWith("geometry.") -> {
                         foundGeoKey = true
                         availableGeos += key
-                        val shouldBake = (targetGeometryId != null && targetGeometryId == key) ||
+                        val shouldBake = (targetGeometryId != null && geoIdsMatch(key, targetGeometryId)) ||
                             (targetGeometryId == null && selectedMesh == null)
                         if (jr.peek() == JsonToken.BEGIN_OBJECT) {
                             if (shouldBake) {
@@ -240,6 +314,7 @@ object StreamingModelLoader {
                                 selectedModelGeo = legacyRes.uiGeo
                                 selectedId = legacyRes.identifier
                                 totalCubesSeenInSelected = legacyRes.totalCubesInGeo
+                                totalPolysSeenInSelected = legacyRes.totalPolysInGeo
                             } else {
                                 jr.skipValue()
                             }
@@ -324,10 +399,13 @@ object StreamingModelLoader {
             }
 
             if (!foundGeoKey || selectedMesh == null) {
-                val msg = if (!foundGeoKey) {
-                    "Missing 'minecraft:geometry', 'geometry.*', or Blockbench 'elements' root key."
-                } else {
-                    "No valid geometry entries found in model file."
+                val msg = when {
+                    detectedNonGeoType != null && !foundGeoKey ->
+                        "This file contains '$detectedNonGeoType' (client entity/attachable), not 3D geometry. Open it in Entity Preview or Editor instead."
+                    !foundGeoKey ->
+                        "Missing 'minecraft:geometry', 'geometry.*', or Blockbench 'elements' root key."
+                    else ->
+                        "No matching geometry found (requested '${targetGeometryId ?: "first"}', available: ${availableGeos.joinToString()})."
                 }
                 return StreamingModelResult(
                     availableGeometries = availableGeos,
@@ -343,8 +421,12 @@ object StreamingModelLoader {
                 availableGeometries = availableGeos,
                 selectedGeometryId = selectedId,
                 totalCubesInSource = totalCubesSeenInSelected,
-                recommendSimplified = !simplifiedView && totalCubesSeenInSelected > SIMPLIFY_RECOMMEND_THRESHOLD,
+                totalPolysInSource = totalPolysSeenInSelected,
+                locatorsCount = selectedMesh.locators.size,
+                recommendSimplified = !simplifiedView &&
+                    (totalCubesSeenInSelected + totalPolysSeenInSelected) > SIMPLIFY_RECOMMEND_THRESHOLD,
                 warnings = warnings.toList(),
+                diagnosticsNote = selectedMesh.diagnosticsNote,
                 errorMessage = null,
                 errorLine = 1
             )
@@ -378,11 +460,20 @@ object StreamingModelLoader {
         }
     }
 
+    private fun geoIdsMatch(actual: String, target: String?): Boolean {
+        if (target.isNullOrBlank()) return false
+        if (actual == target || actual.equals(target, ignoreCase = true)) return true
+        val actualBase = actual.substringBefore(':').trim()
+        val targetBase = target.substringBefore(':').trim()
+        return actualBase.isNotEmpty() && actualBase.equals(targetBase, ignoreCase = true)
+    }
+
     private data class GeoParseInternal(
         val identifier: String,
         val baked: BakedModelMesh?,
         val uiGeo: ModelGeometry?,
-        val totalCubesInGeo: Int
+        val totalCubesInGeo: Int,
+        val totalPolysInGeo: Int = 0
     )
 
     private fun parseModernGeometryEntry(
@@ -402,12 +493,10 @@ object StreamingModelLoader {
         var bw = 2f
         var bh = 2f
 
-        // Defer decision: if `description` comes first (standard 99% of files), we know identifier before `bones`!
-        // If `bones` appears before `description`, bake when `!alreadyHaveSelected && targetGeometryId == null`.
         val builder = MeshBatchBuilder(256)
         val uiBones = ArrayList<ModelBone>(32)
-        var uiCubesEmitted = 0
         var totalCubesInGeo = 0
+        var totalPolysInGeo = 0
         var skippedBones = false
 
         jr.beginObject()
@@ -438,11 +527,11 @@ object StreamingModelLoader {
                 }
                 "bones" -> {
                     val shouldBake = when {
-                        targetGeometryId != null -> identifier == targetGeometryId || (!alreadyHaveSelected && identifier == "geometry.unknown" && isFirstEntry)
+                        targetGeometryId != null -> geoIdsMatch(identifier, targetGeometryId) || (!alreadyHaveSelected && identifier == "geometry.unknown" && isFirstEntry)
                         else -> !alreadyHaveSelected
                     }
                     if (shouldBake && jr.peek() == JsonToken.BEGIN_ARRAY) {
-                        totalCubesInGeo = parseBonesArray(
+                        val counts = parseBonesArray(
                             jr = jr,
                             lineReader = lineReader,
                             texW = tw,
@@ -453,7 +542,8 @@ object StreamingModelLoader {
                             uiCubeBudget = UI_CUBE_META_CAP,
                             warnings = warnings
                         )
-                        uiCubesEmitted = uiBones.sumOf { it.cubes.size }
+                        totalCubesInGeo = counts.cubes
+                        totalPolysInGeo = counts.polys
                     } else {
                         skippedBones = true
                         jr.skipValue()
@@ -465,16 +555,21 @@ object StreamingModelLoader {
         jr.endObject()
 
         val matchesSelection = if (targetGeometryId != null) {
-            identifier == targetGeometryId
+            geoIdsMatch(identifier, targetGeometryId)
         } else {
             !alreadyHaveSelected && isFirstEntry
         }
 
         if (!matchesSelection || skippedBones) {
-            return GeoParseInternal(identifier, null, null, totalCubesInGeo)
+            return GeoParseInternal(identifier, null, null, totalCubesInGeo, totalPolysInGeo)
         }
 
         val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+        val diagNote = if (totalCubesInGeo == 0 && totalPolysInGeo == 0) {
+            "Geometry parsed with ${uiBones.size} bones, 0 cubes, and 0 poly_mesh faces."
+        } else {
+            ""
+        }
         val mesh = builder.build(
             identifier = identifier,
             formatVersion = formatVersion,
@@ -484,7 +579,8 @@ object StreamingModelLoader {
             visibleBoundsHeight = bh,
             warnings = warnings.toList(),
             parseBakeMs = elapsedMs,
-            isSimplified = simplifiedView && totalCubesInGeo > builder.bakedCubeCount
+            isSimplified = simplifiedView && (totalCubesInGeo > builder.bakedCubeCount || totalPolysInGeo > builder.bakedPolyCount),
+            diagnosticsNote = diagNote
         )
         val geoMeta = ModelGeometry(
             identifier = identifier,
@@ -495,7 +591,7 @@ object StreamingModelLoader {
             visibleBoundsHeight = bh,
             bones = uiBones
         )
-        return GeoParseInternal(identifier, mesh, geoMeta, totalCubesInGeo)
+        return GeoParseInternal(identifier, mesh, geoMeta, totalCubesInGeo, totalPolysInGeo)
     }
 
     private fun parseGeometryObjectBody(
@@ -516,6 +612,7 @@ object StreamingModelLoader {
         val builder = MeshBatchBuilder(256)
         val uiBones = ArrayList<ModelBone>(32)
         var totalCubesInGeo = 0
+        var totalPolysInGeo = 0
 
         jr.beginObject()
         while (jr.hasNext()) {
@@ -547,7 +644,7 @@ object StreamingModelLoader {
                         if (th <= 0) th = 64
                     }
                     if (jr.peek() == JsonToken.BEGIN_ARRAY) {
-                        totalCubesInGeo = parseBonesArray(
+                        val counts = parseBonesArray(
                             jr = jr,
                             lineReader = lineReader,
                             texW = tw,
@@ -558,6 +655,8 @@ object StreamingModelLoader {
                             uiCubeBudget = UI_CUBE_META_CAP,
                             warnings = warnings
                         )
+                        totalCubesInGeo = counts.cubes
+                        totalPolysInGeo = counts.polys
                     } else jr.skipValue()
                 }
                 else -> jr.skipValue()
@@ -577,7 +676,7 @@ object StreamingModelLoader {
             visibleBoundsHeight = bh,
             warnings = warnings.toList(),
             parseBakeMs = elapsedMs,
-            isSimplified = simplifiedView && totalCubesInGeo > builder.bakedCubeCount
+            isSimplified = simplifiedView && (totalCubesInGeo > builder.bakedCubeCount || totalPolysInGeo > builder.bakedPolyCount)
         )
         val geoMeta = ModelGeometry(
             identifier = identifier,
@@ -588,7 +687,17 @@ object StreamingModelLoader {
             visibleBoundsHeight = bh,
             bones = uiBones
         )
-        return GeoParseInternal(identifier, mesh, geoMeta, totalCubesInGeo)
+        return GeoParseInternal(identifier, mesh, geoMeta, totalCubesInGeo, totalPolysInGeo)
+    }
+
+    private data class BonesCountResult(val cubes: Int, val polys: Int)
+
+    private class TempPolyMeshData {
+        var normalizedUvs = false
+        val positions = ArrayList<FloatArray>()
+        val normals = ArrayList<FloatArray>()
+        val uvs = ArrayList<FloatArray>()
+        val polys = ArrayList<List<IntArray>>()
     }
 
     private fun parseBonesArray(
@@ -601,8 +710,9 @@ object StreamingModelLoader {
         uiBones: MutableList<ModelBone>,
         uiCubeBudget: Int,
         warnings: MutableSet<String>
-    ): Int {
+    ): BonesCountResult {
         var totalCubes = 0
+        var totalPolys = 0
         var uiCubesCount = 0
         var boneCounter = 0
 
@@ -623,9 +733,9 @@ object StreamingModelLoader {
             var boneInflate = 0f
             var neverRender = false
 
-            // Temporarily hold only raw cubes of the single current bone in a tiny streaming pass?
-            // Wait: if cubes appear BEFORE name/mirror/inflate inside a bone object, we buffer ONLY this bone's raw floats.
             val pendingCubes = ArrayList<TempCubeData>(16)
+            val pendingLocators = ArrayList<ModelLocator>(4)
+            var pendingPolyMesh: TempPolyMeshData? = null
 
             jr.beginObject()
             while (jr.hasNext()) {
@@ -651,11 +761,22 @@ object StreamingModelLoader {
                     "inflate" -> boneInflate = readFloatSafe(jr, 0f)
                     "neverRender", "neverrender" -> neverRender = readBooleanSafe(jr, false)
                     "locators" -> {
-                        warnings += "Bone locators skipped in 3D preview."
-                        jr.skipValue()
+                        if (jr.peek() == JsonToken.BEGIN_OBJECT) {
+                            parseLocatorsObject(jr, pendingLocators)
+                        } else {
+                            jr.skipValue()
+                        }
                     }
-                    "poly_mesh", "texture_meshes" -> {
-                        warnings += "Unsupported poly_mesh/texture_meshes geometry skipped safely."
+                    "poly_mesh" -> {
+                        if (jr.peek() == JsonToken.BEGIN_OBJECT) {
+                            pendingPolyMesh = parseSinglePolyMesh(jr, HARD_MAX_POLYS - totalPolys, warnings)
+                            totalPolys += pendingPolyMesh.polys.size
+                        } else {
+                            jr.skipValue()
+                        }
+                    }
+                    "texture_meshes" -> {
+                        warnings += "texture_meshes sprite extrusion present in bone (metadata parsed)."
                         jr.skipValue()
                     }
                     "cubes" -> {
@@ -695,8 +816,16 @@ object StreamingModelLoader {
                 cubeCount = pendingCubes.size,
                 jsonLine = nameLine,
                 minX = 0f, minY = 0f, minZ = 0f,
-                maxX = 0f, maxY = 0f, maxZ = 0f
+                maxX = 0f, maxY = 0f, maxZ = 0f,
+                polyCount = 0
             )
+
+            for (loc in pendingLocators) {
+                val ox = loc.position.getOrElse(0) { 0f }
+                val oy = loc.position.getOrElse(1) { 0f }
+                val oz = loc.position.getOrElse(2) { 0f }
+                builder.addLocator(boneName = boneName, boneIndex = boneIdx, name = loc.name, x = ox, y = oy, z = oz)
+            }
 
             var bMinX = Float.POSITIVE_INFINITY
             var bMinY = Float.POSITIVE_INFINITY
@@ -707,7 +836,6 @@ object StreamingModelLoader {
             val boneUiCubes = if (uiCubesCount < uiCubeBudget) ArrayList<ModelCube>(minOf(pendingCubes.size, 32)) else null
 
             val stride = if (simplifiedView && pendingCubes.size > 4) 3 else 1
-            var emittedInBone = 0
             for (cIdx in pendingCubes.indices) {
                 val c = pendingCubes[cIdx]
                 val effectiveInflate = if (c.hasInflate) c.inflate else boneInflate
@@ -739,7 +867,6 @@ object StreamingModelLoader {
                         cubeRot = c.rot,
                         cubePivot = c.pivot
                     )
-                    emittedInBone++
                 }
 
                 if (boneUiCubes != null && uiCubesCount < uiCubeBudget) {
@@ -758,12 +885,37 @@ object StreamingModelLoader {
                 }
             }
 
-            if (pendingCubes.isNotEmpty()) {
+            var emittedPolys = 0
+            pendingPolyMesh?.let { pm ->
+                val polyListToEmit = if (simplifiedView && pm.polys.size > 40) {
+                    pm.polys.filterIndexed { idx, _ -> idx % 2 == 0 }
+                } else {
+                    pm.polys
+                }
+                emittedPolys = builder.emitPolyMesh(
+                    boneIndex = boneIdx,
+                    texW = texW,
+                    texH = texH,
+                    positions = pm.positions,
+                    normals = pm.normals,
+                    uvs = pm.uvs,
+                    normalizedUvs = pm.normalizedUvs,
+                    polys = polyListToEmit
+                )
+                for (pos in pm.positions) {
+                    if (pos[0] < bMinX) bMinX = pos[0]; if (pos[0] > bMaxX) bMaxX = pos[0]
+                    if (pos[1] < bMinY) bMinY = pos[1]; if (pos[1] > bMaxY) bMaxY = pos[1]
+                    if (pos[2] < bMinZ) bMinZ = pos[2]; if (pos[2] > bMaxZ) bMaxZ = pos[2]
+                }
+            }
+
+            if (pendingCubes.isNotEmpty() || emittedPolys > 0) {
                 builder.updateBoneBoundsAndCount(
                     boneIndex = boneIdx,
                     cubeCount = pendingCubes.size,
                     minX = bMinX, minY = bMinY, minZ = bMinZ,
-                    maxX = bMaxX, maxY = bMaxY, maxZ = bMaxZ
+                    maxX = bMaxX, maxY = bMaxY, maxZ = bMaxZ,
+                    polyCount = emittedPolys
                 )
             }
 
@@ -777,12 +929,133 @@ object StreamingModelLoader {
                 inflate = boneInflate,
                 neverRender = neverRender,
                 cubes = boneUiCubes ?: emptyList(),
+                polyCount = emittedPolys,
+                locators = pendingLocators,
                 jsonLine = nameLine
             )
             boneCounter++
         }
         jr.endArray()
-        return totalCubes
+        return BonesCountResult(totalCubes, totalPolys)
+    }
+
+    private fun parseLocatorsObject(jr: JsonReader, out: MutableList<ModelLocator>) {
+        jr.beginObject()
+        while (jr.hasNext()) {
+            val locName = jr.nextName()
+            when (jr.peek()) {
+                JsonToken.BEGIN_ARRAY -> {
+                    val v = readFloat3(jr, 0f, 0f, 0f)
+                    out += ModelLocator(name = locName, position = listOf(v[0], v[1], v[2]))
+                }
+                JsonToken.BEGIN_OBJECT -> {
+                    var offset = floatArrayOf(0f, 0f, 0f)
+                    jr.beginObject()
+                    while (jr.hasNext()) {
+                        when (jr.nextName()) {
+                            "offset", "position" -> offset = readFloat3(jr, 0f, 0f, 0f)
+                            else -> jr.skipValue()
+                        }
+                    }
+                    jr.endObject()
+                    out += ModelLocator(name = locName, position = listOf(offset[0], offset[1], offset[2]))
+                }
+                else -> jr.skipValue()
+            }
+        }
+        jr.endObject()
+    }
+
+    private fun parseSinglePolyMesh(
+        jr: JsonReader,
+        remainingPolyBudget: Int,
+        warnings: MutableSet<String>
+    ): TempPolyMeshData {
+        val pm = TempPolyMeshData()
+        jr.beginObject()
+        while (jr.hasNext()) {
+            when (jr.nextName()) {
+                "normalized_uvs" -> pm.normalizedUvs = readBooleanSafe(jr, false)
+                "positions" -> {
+                    if (jr.peek() == JsonToken.BEGIN_ARRAY) {
+                        jr.beginArray()
+                        while (jr.hasNext()) {
+                            pm.positions += readFloat3(jr, 0f, 0f, 0f)
+                        }
+                        jr.endArray()
+                    } else jr.skipValue()
+                }
+                "normals" -> {
+                    if (jr.peek() == JsonToken.BEGIN_ARRAY) {
+                        jr.beginArray()
+                        while (jr.hasNext()) {
+                            pm.normals += readFloat3(jr, 0f, 1f, 0f)
+                        }
+                        jr.endArray()
+                    } else jr.skipValue()
+                }
+                "uvs" -> {
+                    if (jr.peek() == JsonToken.BEGIN_ARRAY) {
+                        jr.beginArray()
+                        while (jr.hasNext()) {
+                            pm.uvs += readFloat2(jr, 0f, 0f)
+                        }
+                        jr.endArray()
+                    } else jr.skipValue()
+                }
+                "polys" -> {
+                    if (jr.peek() == JsonToken.BEGIN_ARRAY) {
+                        jr.beginArray()
+                        while (jr.hasNext()) {
+                            if (jr.peek() == JsonToken.BEGIN_ARRAY) {
+                                if (pm.polys.size < remainingPolyBudget.coerceAtLeast(0)) {
+                                    val verts = ArrayList<IntArray>(4)
+                                    jr.beginArray()
+                                    while (jr.hasNext()) {
+                                        when (jr.peek()) {
+                                            JsonToken.BEGIN_ARRAY -> {
+                                                val triple = intArrayOf(0, -1, -1)
+                                                jr.beginArray()
+                                                var vi = 0
+                                                while (jr.hasNext()) {
+                                                    if (vi < 3) {
+                                                        triple[vi] = readFloatSafe(jr, 0f).toInt()
+                                                    } else {
+                                                        jr.skipValue()
+                                                    }
+                                                    vi++
+                                                }
+                                                jr.endArray()
+                                                verts += triple
+                                            }
+                                            JsonToken.NUMBER -> {
+                                                // Fallback flat index array [pIdx, ...]
+                                                val pIdx = readFloatSafe(jr, 0f).toInt()
+                                                verts += intArrayOf(pIdx, pIdx, pIdx)
+                                            }
+                                            else -> jr.skipValue()
+                                        }
+                                    }
+                                    jr.endArray()
+                                    if (verts.size >= 3) {
+                                        pm.polys += verts
+                                    }
+                                } else {
+                                    warnings += "Model exceeded $HARD_MAX_POLYS poly_mesh faces; remaining faces clipped."
+                                    jr.skipValue()
+                                }
+                            } else {
+                                jr.skipValue()
+                            }
+                        }
+                        jr.endArray()
+                    } else jr.skipValue()
+                }
+                else -> jr.skipValue()
+            }
+        }
+        jr.endObject()
+        return pm
     }
 
     private class TempCubeData {

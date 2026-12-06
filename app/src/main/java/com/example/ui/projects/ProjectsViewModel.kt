@@ -7,6 +7,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.core.database.FilePinEntity
 import com.example.core.datastore.SettingsDataStore
 import com.example.core.model.AddonProject
+import com.example.core.model.ArchiveProgress
 import com.example.core.model.ConflictResolution
 import com.example.core.model.ExportFormat
 import com.example.core.model.FileDiffSummary
@@ -18,15 +19,21 @@ import com.example.core.model.ImportReport
 import com.example.core.model.MinecraftTargetVersion
 import com.example.core.model.ProjectTemplate
 import com.example.core.model.SnapshotRecord
+import com.example.core.model.StudioSettings
+import com.example.core.model.TrashEntry
 import com.example.core.model.ValidationIssue
 import com.example.data.archive.AddonArchiveManager
 import com.example.data.history.VersionHistoryManager
 import com.example.data.validation.AddonValidator
 import com.example.data.validation.VersionConverter
 import com.example.data.workspace.ProjectWorkspaceManager
+import com.example.feature.graph.DependencyGraphEngine
+import com.example.feature.graph.GraphImpactReport
 import com.example.ui.StudioSharedState
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -37,8 +44,30 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
+
+data class ProjectOverviewSummary(
+    val project: AddonProject,
+    val bpPackName: String?,
+    val rpPackName: String?,
+    val contentCounts: Map<String, Int>,
+    val detectedVersionLabel: String,
+    val effectiveTargetLabel: String,
+    val fileCount: Int,
+    val storageBytes: Long,
+    val dirtyTabCount: Int,
+    val snapshotCount: Int
+)
+
+data class PendingGraphImpact(
+    val actionTitle: String,
+    val targetPaths: List<String>,
+    val impact: GraphImpactReport,
+    val renamePair: Pair<String, String>? = null
+)
 
 data class ProjectsUiState(
     val projects: List<AddonProject> = emptyList(),
@@ -57,12 +86,25 @@ data class ProjectsUiState(
     val pendingImportName: String? = null,
     val importConflicts: List<ImportConflict> = emptyList(),
     val importReport: ImportReport? = null,
-    val importProgress: com.example.core.model.ArchiveProgress? = null,
+    val lastCompletedImportReport: ImportReport? = null,
+    val importProgress: ArchiveProgress? = null,
     val isBusy: Boolean = false,
     val statusMessage: String? = null,
     val validationIssues: List<ValidationIssue> = emptyList(),
     val snapshots: List<SnapshotRecord> = emptyList(),
-    val activeSnapshotDiff: Pair<SnapshotRecord, List<FileDiffSummary>>? = null
+    val activeSnapshotDiff: Pair<SnapshotRecord, List<FileDiffSummary>>? = null,
+    // Project removal, multi-select, Trash & Overview
+    val dirtyTabCounts: Map<String, Int> = emptyMap(),
+    val projectMultiSelectMode: Boolean = false,
+    val selectedProjectIds: Set<String> = emptySet(),
+    val removeDialogProjects: List<AddonProject> = emptyList(),
+    val removeDialogFileCounts: Map<String, Int> = emptyMap(),
+    val removeDialogStorageBytes: Map<String, Long> = emptyMap(),
+    val undoTrashPrompt: TrashEntry? = null,
+    val renameProjectTarget: AddonProject? = null,
+    val overviewSummary: ProjectOverviewSummary? = null,
+    val showValidatorSheet: Boolean = false,
+    val pendingGraphImpact: PendingGraphImpact? = null
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -74,17 +116,32 @@ class ProjectsViewModel @Inject constructor(
     private val versionConverter: VersionConverter,
     private val historyManager: VersionHistoryManager,
     private val settingsDataStore: SettingsDataStore,
-    private val sharedState: StudioSharedState
+    private val sharedState: StudioSharedState,
+    private val dependencyGraphEngine: DependencyGraphEngine
 ) : ViewModel() {
+
+    constructor(
+        workspaceManager: ProjectWorkspaceManager,
+        archiveManager: AddonArchiveManager,
+        validator: AddonValidator,
+        versionConverter: VersionConverter,
+        historyManager: VersionHistoryManager,
+        settingsDataStore: SettingsDataStore,
+        sharedState: StudioSharedState
+    ) : this(
+        workspaceManager, archiveManager, validator, versionConverter,
+        historyManager, settingsDataStore, sharedState,
+        DependencyGraphEngine(workspaceManager, kotlinx.serialization.json.Json { ignoreUnknownKeys = true; isLenient = true })
+    )
 
     private val _uiState = MutableStateFlow(ProjectsUiState())
     val uiState: StateFlow<ProjectsUiState> = _uiState.asStateFlow()
 
-    private var importJob: kotlinx.coroutines.Job? = null
-    private val importCancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+    private var importJob: Job? = null
+    private val importCancelled = AtomicBoolean(false)
 
     val settingsFlow = settingsDataStore.settingsFlow.stateIn(
-        viewModelScope, SharingStarted.WhileSubscribed(5000), com.example.core.model.StudioSettings()
+        viewModelScope, SharingStarted.WhileSubscribed(5000), StudioSettings()
     )
 
     init {
@@ -97,9 +154,28 @@ class ProjectsViewModel @Inject constructor(
                     val defaultExpanded = if (state.expandedFolders.isEmpty() && active != null) {
                         setOf(active.bpDirName, active.rpDirName)
                     } else state.expandedFolders
-                    state.copy(projects = projects, activeProject = active, expandedFolders = defaultExpanded)
+                    val prunedSelection = state.selectedProjectIds.intersect(projects.map { it.id }.toSet())
+                    state.copy(
+                        projects = projects,
+                        activeProject = active,
+                        expandedFolders = defaultExpanded,
+                        selectedProjectIds = prunedSelection,
+                        projectMultiSelectMode = state.projectMultiSelectMode && projects.isNotEmpty()
+                    )
                 }
                 refreshFiles()
+            }
+        }
+
+        viewModelScope.launch {
+            sharedState.dirtyTabCountsFlow.collect { map ->
+                _uiState.update { it.copy(dirtyTabCounts = map) }
+            }
+        }
+
+        viewModelScope.launch {
+            sharedState.openProjectOverviewEvents.collect { projId ->
+                openProjectOverview(projId)
             }
         }
 
@@ -144,12 +220,249 @@ class ProjectsViewModel @Inject constructor(
         }
     }
 
+    fun openRenameProject(project: AddonProject) {
+        _uiState.update { it.copy(renameProjectTarget = project) }
+    }
+
+    fun dismissRenameProject() {
+        _uiState.update { it.copy(renameProjectTarget = null) }
+    }
+
+    fun renameProject(projectId: String, newName: String) {
+        viewModelScope.launch {
+            workspaceManager.renameProject(projectId, newName)
+            _uiState.update { it.copy(renameProjectTarget = null, statusMessage = "Renamed project to '${newName.trim()}'") }
+        }
+    }
+
+    fun duplicateProject(projectId: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true) }
+            val copy = workspaceManager.duplicateProject(projectId)
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    statusMessage = if (copy != null) "Duplicated as '${copy.name}'" else "Duplicate failed"
+                )
+            }
+        }
+    }
+
+    fun toggleProjectMultiSelect() {
+        _uiState.update { s ->
+            val next = !s.projectMultiSelectMode
+            s.copy(
+                projectMultiSelectMode = next,
+                selectedProjectIds = if (!next) emptySet() else s.selectedProjectIds
+            )
+        }
+    }
+
+    fun toggleSelectProjectId(projectId: String) {
+        _uiState.update { s ->
+            val next = if (projectId in s.selectedProjectIds) s.selectedProjectIds - projectId else s.selectedProjectIds + projectId
+            s.copy(selectedProjectIds = next)
+        }
+    }
+
+    fun requestRemoveProject(project: AddonProject) {
+        prepareRemoveDialog(listOf(project))
+    }
+
+    fun requestRemoveSelectedProjects() {
+        val selectedIds = _uiState.value.selectedProjectIds
+        val list = _uiState.value.projects.filter { it.id in selectedIds }
+        if (list.isNotEmpty()) prepareRemoveDialog(list)
+    }
+
+    private fun prepareRemoveDialog(targets: List<AddonProject>) {
+        viewModelScope.launch {
+            val (counts, bytes) = withContext(Dispatchers.IO) {
+                val cMap = mutableMapOf<String, Int>()
+                val bMap = mutableMapOf<String, Long>()
+                targets.forEach { proj ->
+                    val root = File(proj.rootPath)
+                    var fc = 0
+                    var sz = 0L
+                    if (root.exists()) {
+                        root.walkTopDown().filter { it.isFile }.forEach { f ->
+                            fc++
+                            sz += f.length()
+                        }
+                    }
+                    cMap[proj.id] = fc
+                    bMap[proj.id] = sz
+                }
+                cMap to bMap
+            }
+            _uiState.update {
+                it.copy(
+                    removeDialogProjects = targets,
+                    removeDialogFileCounts = counts,
+                    removeDialogStorageBytes = bytes
+                )
+            }
+        }
+    }
+
+    fun dismissRemoveDialog() {
+        _uiState.update { it.copy(removeDialogProjects = emptyList()) }
+    }
+
+    fun confirmMoveToTrash(deleteExtras: Boolean) {
+        val targets = _uiState.value.removeDialogProjects
+        if (targets.isEmpty()) return
+        _uiState.update {
+            it.copy(
+                removeDialogProjects = emptyList(),
+                projectMultiSelectMode = false,
+                selectedProjectIds = emptySet(),
+                isBusy = true
+            )
+        }
+        viewModelScope.launch {
+            val moved = mutableListOf<TrashEntry>()
+            for (proj in targets) {
+                val entry = workspaceManager.moveProjectToTrash(proj.id, deleteExtras = deleteExtras)
+                if (entry != null) moved += entry
+                sharedState.notifyProjectDeleted(proj.id)
+            }
+            val singleUndo = if (moved.size == 1) moved.first() else null
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    undoTrashPrompt = singleUndo,
+                    statusMessage = if (moved.size > 1) {
+                        "Moved ${moved.size} projects to Trash (30-day recovery in Settings)"
+                    } else null
+                )
+            }
+        }
+    }
+
+    fun confirmRemoveFromListOnly() {
+        val targets = _uiState.value.removeDialogProjects
+        if (targets.isEmpty()) return
+        _uiState.update {
+            it.copy(
+                removeDialogProjects = emptyList(),
+                projectMultiSelectMode = false,
+                selectedProjectIds = emptySet(),
+                isBusy = true
+            )
+        }
+        viewModelScope.launch {
+            targets.forEach { proj ->
+                workspaceManager.removeProjectFromListOnly(proj.id)
+                sharedState.notifyProjectDeleted(proj.id)
+            }
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    statusMessage = if (targets.size == 1) {
+                        "Removed '${targets.first().name}' from list (files kept on device)"
+                    } else {
+                        "Removed ${targets.size} projects from list (files kept on device)"
+                    }
+                )
+            }
+        }
+    }
+
+    fun exportBackupAndMoveToTrash(project: AddonProject, format: ExportFormat, targetUri: Uri, deleteExtras: Boolean) {
+        _uiState.update { it.copy(removeDialogProjects = emptyList(), isBusy = true) }
+        viewModelScope.launch {
+            val res = archiveManager.exportPackToUri(project, format, bumpPatchVersion = false, targetUri = targetUri)
+            res.fold(
+                onSuccess = {
+                    val entry = workspaceManager.moveProjectToTrash(project.id, deleteExtras = deleteExtras)
+                    sharedState.notifyProjectDeleted(project.id)
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            undoTrashPrompt = entry,
+                            statusMessage = "Backup saved; moved '${project.name}' to Trash"
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            statusMessage = "Backup failed (${err.message}); project was NOT deleted"
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun undoLastTrashProject() {
+        val entry = _uiState.value.undoTrashPrompt ?: return
+        _uiState.update { it.copy(undoTrashPrompt = null) }
+        viewModelScope.launch {
+            val restored = workspaceManager.restoreFromTrash(entry.trashId)
+            _uiState.update {
+                it.copy(statusMessage = if (restored != null) "Restored '${restored.name}'" else "Trash entry no longer available")
+            }
+        }
+    }
+
+    fun clearTrashUndoPrompt() {
+        _uiState.update { it.copy(undoTrashPrompt = null) }
+    }
+
     fun deleteActiveProject() {
         val proj = _uiState.value.activeProject ?: return
+        requestRemoveProject(proj)
+    }
+
+    fun openProjectOverview(projectId: String? = _uiState.value.activeProject?.id) {
+        val proj = projectId?.let { id -> _uiState.value.projects.firstOrNull { it.id == id } }
+            ?: _uiState.value.activeProject ?: return
         viewModelScope.launch {
-            workspaceManager.deleteProject(proj.id)
-            _uiState.update { it.copy(statusMessage = "Deleted project '${proj.name}'") }
+            val summary = withContext(Dispatchers.IO) {
+                val (bpName, rpName) = validator.readPackDisplayNames(proj)
+                val counts = validator.countAddonContent(proj)
+                val detected = proj.detectedVersionLabel?.takeIf { it.isNotBlank() }
+                    ?: validator.detectProjectTargetVersion(proj)
+                val (_, effectiveLabel) = validator.resolveEffectiveTargetDisplay(proj, settingsFlow.value)
+                val root = File(proj.rootPath)
+                var fc = 0
+                var sz = 0L
+                if (root.exists()) {
+                    root.walkTopDown()
+                        .onEnter { it.name != ".git" && it.name != ".studio" && it.name != "snapshots" }
+                        .filter { it.isFile }
+                        .forEach { f -> fc++; sz += f.length() }
+                }
+                ProjectOverviewSummary(
+                    project = proj,
+                    bpPackName = bpName,
+                    rpPackName = rpName,
+                    contentCounts = counts,
+                    detectedVersionLabel = detected,
+                    effectiveTargetLabel = effectiveLabel,
+                    fileCount = fc,
+                    storageBytes = sz,
+                    dirtyTabCount = _uiState.value.dirtyTabCounts[proj.id] ?: 0,
+                    snapshotCount = historyManager.observeSnapshotsSnapshotCount(proj.id)
+                )
+            }
+            _uiState.update { it.copy(overviewSummary = summary) }
         }
+    }
+
+    private suspend fun VersionHistoryManager.observeSnapshotsSnapshotCount(projectId: String): Int {
+        return _uiState.value.snapshots.count { it.projectId == projectId }
+    }
+
+    fun dismissProjectOverview() {
+        _uiState.update { it.copy(overviewSummary = null) }
+    }
+
+    fun openDependencyGraph() {
+        sharedState.openModelsSubMode("GRAPH")
     }
 
     fun toggleFolderExpanded(relativePath: String) {
@@ -200,9 +513,14 @@ class ProjectsViewModel @Inject constructor(
         }
     }
 
-    fun openInEditor(relativePath: String) {
+    fun openInEditor(relativePath: String, line: Int = 1) {
         val proj = _uiState.value.activeProject ?: return
-        sharedState.openFileInEditor(proj.id, relativePath)
+        sharedState.openFileInEditor(proj.id, relativePath, line)
+    }
+
+    fun openFileFromReport(projectId: String, relativePath: String, line: Int = 1) {
+        _uiState.update { it.copy(importReport = null) }
+        sharedState.openFileInEditor(projectId, relativePath, line)
     }
 
     fun createFileOrFolder(relativePath: String, isDir: Boolean) {
@@ -210,6 +528,7 @@ class ProjectsViewModel @Inject constructor(
         viewModelScope.launch {
             val initial = if (!isDir && relativePath.endsWith(".json", true)) "{\n  \n}\n" else ""
             workspaceManager.createFileOrFolder(proj, relativePath, isDir, initial)
+            dependencyGraphEngine?.invalidate(proj.id)
             refreshFiles()
             if (!isDir) sharedState.openFileInEditor(proj.id, relativePath)
         }
@@ -218,15 +537,35 @@ class ProjectsViewModel @Inject constructor(
     fun renameFile(relativePath: String, newName: String) {
         val proj = _uiState.value.activeProject ?: return
         viewModelScope.launch {
-            workspaceManager.renameFile(proj, relativePath, newName)
-            refreshFiles()
+            val impact = computeImpactIfAvailable(proj, listOf(relativePath))
+            if (impact != null && impact.brokenEdgesCount > 0) {
+                _uiState.update {
+                    it.copy(
+                        pendingGraphImpact = PendingGraphImpact(
+                            actionTitle = "Rename to '$newName'?",
+                            targetPaths = listOf(relativePath),
+                            impact = impact,
+                            renamePair = relativePath to newName
+                        )
+                    )
+                }
+            } else {
+                executeRenameFile(proj, relativePath, newName)
+            }
         }
+    }
+
+    private suspend fun executeRenameFile(proj: AddonProject, relativePath: String, newName: String) {
+        workspaceManager.renameFile(proj, relativePath, newName)
+        dependencyGraphEngine?.invalidate(proj.id)
+        refreshFiles()
     }
 
     fun duplicateFile(relativePath: String) {
         val proj = _uiState.value.activeProject ?: return
         viewModelScope.launch {
             workspaceManager.duplicateFile(proj, relativePath)
+            dependencyGraphEngine?.invalidate(proj.id)
             refreshFiles()
         }
     }
@@ -237,8 +576,29 @@ class ProjectsViewModel @Inject constructor(
         if (selected.isEmpty()) return
         viewModelScope.launch {
             workspaceManager.copyOrMoveFiles(proj, selected, targetDirRelative, move)
+            dependencyGraphEngine?.invalidate(proj.id)
             _uiState.update { it.copy(selectedPaths = emptySet(), statusMessage = if (move) "Moved items" else "Copied items") }
             refreshFiles()
+        }
+    }
+
+    fun deleteFile(relativePath: String) {
+        val proj = _uiState.value.activeProject ?: return
+        viewModelScope.launch {
+            val impact = computeImpactIfAvailable(proj, listOf(relativePath))
+            if (impact != null && impact.brokenEdgesCount > 0) {
+                _uiState.update {
+                    it.copy(
+                        pendingGraphImpact = PendingGraphImpact(
+                            actionTitle = "Delete '${relativePath.substringAfterLast('/')}'?",
+                            targetPaths = listOf(relativePath),
+                            impact = impact
+                        )
+                    )
+                }
+            } else {
+                executeDeleteFiles(proj, listOf(relativePath))
+            }
         }
     }
 
@@ -247,10 +607,62 @@ class ProjectsViewModel @Inject constructor(
         val selected = _uiState.value.selectedPaths.toList()
         if (selected.isEmpty()) return
         viewModelScope.launch {
-            workspaceManager.deleteFiles(proj, selected)
-            _uiState.update { it.copy(selectedPaths = emptySet(), statusMessage = "Deleted ${selected.size} item(s)") }
-            refreshFiles()
+            val impact = computeImpactIfAvailable(proj, selected)
+            if (impact != null && impact.brokenEdgesCount > 0) {
+                _uiState.update {
+                    it.copy(
+                        pendingGraphImpact = PendingGraphImpact(
+                            actionTitle = "Delete ${selected.size} file(s)?",
+                            targetPaths = selected,
+                            impact = impact
+                        )
+                    )
+                }
+            } else {
+                executeDeleteFiles(proj, selected)
+            }
         }
+    }
+
+    private suspend fun executeDeleteFiles(proj: AddonProject, paths: List<String>) {
+        workspaceManager.deleteFiles(proj, paths)
+        dependencyGraphEngine?.invalidate(proj.id)
+        _uiState.update { it.copy(selectedPaths = emptySet(), statusMessage = "Deleted ${paths.size} item(s)") }
+        refreshFiles()
+    }
+
+    fun confirmPendingGraphImpact() {
+        val pending = _uiState.value.pendingGraphImpact ?: return
+        val proj = _uiState.value.activeProject ?: return
+        _uiState.update { it.copy(pendingGraphImpact = null) }
+        viewModelScope.launch {
+            if (pending.renamePair != null) {
+                executeRenameFile(proj, pending.renamePair.first, pending.renamePair.second)
+            } else {
+                executeDeleteFiles(proj, pending.targetPaths)
+            }
+        }
+    }
+
+    fun dismissPendingGraphImpact() {
+        _uiState.update { it.copy(pendingGraphImpact = null, selectedPaths = emptySet()) }
+    }
+
+    private suspend fun computeImpactIfAvailable(proj: AddonProject, paths: List<String>): GraphImpactReport? {
+        val engine = dependencyGraphEngine ?: return null
+        return runCatching {
+            val graph = engine.buildOrGetGraph(proj)
+            // Expand directory prefixes into constituent file paths
+            val expanded = paths.flatMap { p ->
+                val f = workspaceManager.resolveSafe(proj, p)
+                if (f.isDirectory) {
+                    workspaceManager.listFiles(proj)
+                        .filter { !it.isDirectory && (it.relativePath == p || it.relativePath.startsWith("$p/")) }
+                        .map { it.relativePath }
+                } else listOf(p)
+            }.toSet()
+            engine.analyzeDeleteImpact(graph, expanded)
+        }.getOrNull()
     }
 
     fun undoLastFileOp() {
@@ -282,7 +694,9 @@ class ProjectsViewModel @Inject constructor(
     fun runValidation() {
         val proj = _uiState.value.activeProject ?: return
         viewModelScope.launch {
-            val issues = validator.validateProject(proj)
+            val issues = withContext(Dispatchers.IO) {
+                validator.validateProject(proj, settingsFlow.value)
+            }
             _uiState.update {
                 it.copy(
                     validationIssues = issues,
@@ -290,6 +704,52 @@ class ProjectsViewModel @Inject constructor(
                 )
             }
         }
+    }
+
+    fun openProblemsFromReport(report: ImportReport) {
+        _uiState.update {
+            it.copy(
+                importReport = null,
+                validationIssues = report.issues,
+                showValidatorSheet = true
+            )
+        }
+    }
+
+    fun setValidatorDialogVisible(visible: Boolean) {
+        _uiState.update { it.copy(showValidatorSheet = visible) }
+    }
+
+    fun ignoreRuleInActiveProject(ruleCode: String) {
+        val proj = _uiState.value.activeProject ?: return
+        viewModelScope.launch {
+            settingsDataStore.updateProjectValidationOverride(proj.id) { cur ->
+                cur.copy(ignoredRuleCodes = cur.ignoredRuleCodes + ruleCode)
+            }
+            val updatedProj = workspaceManager.getProject(proj.id) ?: proj.copy(ignoredRuleCodes = proj.ignoredRuleCodes + ruleCode)
+            val refreshedIssues = withContext(Dispatchers.IO) { validator.validateProject(updatedProj, settingsFlow.value) }
+            val updatedReport = _uiState.value.importReport?.let { rep ->
+                val filtered = rep.issues.filterNot { it.ruleCode == ruleCode }
+                rep.copy(
+                    issues = filtered,
+                    diagnosticGroups = validator.groupDiagnostics(filtered),
+                    warnings = filtered.take(120).map { "[${it.severity}] ${it.filePath}: ${it.message}" },
+                    hasActionableProblems = filtered.isNotEmpty()
+                )
+            }
+            _uiState.update {
+                it.copy(
+                    validationIssues = refreshedIssues,
+                    importReport = updatedReport,
+                    statusMessage = "Ignored rule $ruleCode in ${proj.name}"
+                )
+            }
+        }
+    }
+
+    fun openValidationSettings() {
+        _uiState.update { it.copy(importReport = null, showValidatorSheet = false) }
+        sharedState.navigateToTab("settings")
     }
 
     fun convertMinecraftVersion(target: MinecraftTargetVersion) {
@@ -336,7 +796,7 @@ class ProjectsViewModel @Inject constructor(
         importJob?.cancel()
         importCancelled.set(false)
         importJob = viewModelScope.launch {
-            _uiState.update { it.copy(isBusy = true, importProgress = com.example.core.model.ArchiveProgress(0, 0L, displayName)) }
+            _uiState.update { it.copy(isBusy = true, importProgress = ArchiveProgress(0, 0L, displayName, "Unpacking")) }
             archiveManager.importArchiveAsProject(
                 uri = uri,
                 displayName = displayName,
@@ -347,7 +807,28 @@ class ProjectsViewModel @Inject constructor(
             ).collect { res ->
                 res.fold(
                     onSuccess = { report ->
-                        _uiState.update { it.copy(isBusy = false, importProgress = null, importReport = report) }
+                        if (report.hasActionableProblems) {
+                            _uiState.update {
+                                it.copy(
+                                    isBusy = false,
+                                    importProgress = null,
+                                    importReport = report,
+                                    lastCompletedImportReport = report
+                                )
+                            }
+                        } else {
+                            // No actionable errors/warnings: auto-skip modal and show concise confirmation
+                            _uiState.update {
+                                it.copy(
+                                    isBusy = false,
+                                    importProgress = null,
+                                    importReport = null,
+                                    lastCompletedImportReport = report,
+                                    statusMessage = "Imported ${report.importedFilesCount} files into '${report.projectName}', no problems found"
+                                )
+                            }
+                        }
+                        dependencyGraphEngine.invalidate(report.projectId)
                         refreshFiles()
                     },
                     onFailure = { err ->
@@ -355,6 +836,12 @@ class ProjectsViewModel @Inject constructor(
                     }
                 )
             }
+        }
+    }
+
+    fun reopenLastImportReport() {
+        _uiState.value.lastCompletedImportReport?.let { rep ->
+            _uiState.update { it.copy(importReport = rep) }
         }
     }
 
@@ -472,6 +959,7 @@ class ProjectsViewModel @Inject constructor(
         val proj = _uiState.value.activeProject ?: return
         viewModelScope.launch {
             historyManager.restoreWholeSnapshot(proj, snapshot)
+            dependencyGraphEngine.invalidate(proj.id)
             _uiState.update { it.copy(activeSnapshotDiff = null, statusMessage = "Restored snapshot '${snapshot.label}'") }
             refreshFiles()
         }
@@ -481,6 +969,7 @@ class ProjectsViewModel @Inject constructor(
         val proj = _uiState.value.activeProject ?: return
         viewModelScope.launch {
             val ok = historyManager.restoreSingleFile(proj, snapshot, relativePath)
+            dependencyGraphEngine.invalidate(proj.id)
             _uiState.update { it.copy(statusMessage = if (ok) "Restored $relativePath" else "File not in snapshot") }
             refreshFiles()
         }
