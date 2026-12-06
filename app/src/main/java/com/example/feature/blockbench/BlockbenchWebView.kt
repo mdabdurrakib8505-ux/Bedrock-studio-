@@ -77,6 +77,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.webkit.WebViewAssetLoader
+import com.example.core.diagnostics.StudioDiagnostics
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.StudioError
 import org.json.JSONObject
@@ -258,9 +259,13 @@ fun BlockbenchWebView(
             lifecycleOwner.lifecycle.removeObserver(observer)
             pendingFileCallback?.onReceiveValue(null)
             pendingFileCallback = null
-            webViewRef?.stopLoading()
-            webViewRef?.removeJavascriptInterface("BedrockBridge")
-            webViewRef?.destroy()
+            webViewRef?.let { wv ->
+                StudioDiagnostics.watchForLeak(wv, "BlockbenchWebView")
+                StudioDiagnostics.decrementWebView()
+                wv.stopLoading()
+                wv.removeJavascriptInterface("BedrockBridge")
+                wv.destroy()
+            }
             webViewRef = null
         }
     }
@@ -279,6 +284,7 @@ fun BlockbenchWebView(
                     .fillMaxSize()
                     .testTag("blockbench_webview"),
                 factory = { ctx ->
+                    StudioDiagnostics.incrementWebView()
                     WebView(ctx).apply {
                         layoutParams = android.view.ViewGroup.LayoutParams(
                             android.view.ViewGroup.LayoutParams.MATCH_PARENT,

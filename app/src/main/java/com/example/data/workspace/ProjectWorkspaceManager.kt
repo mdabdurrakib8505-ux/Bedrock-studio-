@@ -19,13 +19,16 @@ import com.example.core.model.PackSide
 import com.example.core.model.ProjectTemplate
 import com.example.core.model.TrashEntry
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -41,6 +44,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -54,6 +58,10 @@ class ProjectWorkspaceManager @Inject constructor(
 ) {
     private val undoStack = ArrayDeque<FileUndoAction>()
     private val trashMutex = Mutex()
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val cachedStorageBytes = ConcurrentHashMap<String, Long>()
+    private val storageSizeVersion = MutableStateFlow(0L)
+    @Volatile var onProjectFilesChanged: ((String) -> Unit)? = null
     private val _trashItemsFlow = MutableStateFlow<List<TrashEntry>>(emptyList())
     val trashItemsFlow: StateFlow<List<TrashEntry>> = _trashItemsFlow.asStateFlow()
 
@@ -79,17 +87,46 @@ class ProjectWorkspaceManager @Inject constructor(
     fun observeProjects(): Flow<List<AddonProject>> =
         combine(
             projectDao.observeAll(),
-            settingsDataStore.projectValidationOverridesFlow
-        ) { list, overrides ->
-            list.map { entity -> entity.toDomain(overrides[entity.id]) }
+            settingsDataStore.projectValidationOverridesFlow,
+            storageSizeVersion
+        ) { list, overrides, _ ->
+            list.forEach { entity ->
+                if (!cachedStorageBytes.containsKey(entity.id)) {
+                    scheduleStorageRefresh(entity.id, entity.rootPath)
+                }
+            }
+            list.map { entity -> entity.toDomain(overrides[entity.id], cachedStorageBytes[entity.id] ?: 0L) }
         }
 
     fun observePins(projectId: String): Flow<List<FilePinEntity>> =
         filePinDao.observeForProject(projectId)
 
-    suspend fun getProject(projectId: String): AddonProject? {
+    suspend fun getProject(projectId: String): AddonProject? = withContext(Dispatchers.IO) {
         val overrides = settingsDataStore.projectValidationOverridesFlow.first()
-        return projectDao.getById(projectId)?.toDomain(overrides[projectId])
+        projectDao.getById(projectId)?.let { entity ->
+            val size = cachedStorageBytes[entity.id] ?: calculateStorageBytes(File(entity.rootPath)).also {
+                cachedStorageBytes[entity.id] = it
+            }
+            entity.toDomain(overrides[projectId], size)
+        }
+    }
+
+    suspend fun getAllProjectsSnapshot(): List<AddonProject> = withContext(Dispatchers.IO) {
+        val overrides = settingsDataStore.projectValidationOverridesFlow.first()
+        projectDao.observeAll().first().map { entity ->
+            val size = cachedStorageBytes[entity.id] ?: 0L
+            entity.toDomain(overrides[entity.id], size)
+        }
+    }
+
+    private fun scheduleStorageRefresh(projectId: String, rootPath: String) {
+        ioScope.launch {
+            val bytes = calculateStorageBytes(File(rootPath))
+            val prev = cachedStorageBytes.put(projectId, bytes)
+            if (prev != bytes) {
+                storageSizeVersion.value = storageSizeVersion.value + 1
+            }
+        }
     }
 
     suspend fun createProject(
@@ -120,8 +157,10 @@ class ProjectWorkspaceManager @Inject constructor(
             updatedAt = System.currentTimeMillis()
         )
         projectDao.upsert(entity)
+        cachedStorageBytes[id] = calculateStorageBytes(rootDir)
+        storageSizeVersion.value = storageSizeVersion.value + 1
         settingsDataStore.setActiveProjectId(id)
-        entity.toDomain(null)
+        entity.toDomain(null, cachedStorageBytes[id] ?: 0L)
     }
 
     suspend fun renameProject(projectId: String, newName: String) = withContext(Dispatchers.IO) {
@@ -159,8 +198,10 @@ class ProjectWorkspaceManager @Inject constructor(
             updatedAt = System.currentTimeMillis()
         )
         projectDao.upsert(entity)
+        cachedStorageBytes[newId] = calculateStorageBytes(destDir)
+        storageSizeVersion.value = storageSizeVersion.value + 1
         settingsDataStore.setActiveProjectId(newId)
-        entity.toDomain(null)
+        entity.toDomain(null, cachedStorageBytes[newId] ?: 0L)
     }
 
     /**
@@ -212,7 +253,9 @@ class ProjectWorkspaceManager @Inject constructor(
                 linkedRepoOwner = entity.linkedRepoOwner,
                 linkedRepoName = entity.linkedRepoName,
                 linkedBranch = entity.linkedBranch,
-                lastSyncedSha = entity.lastSyncedSha
+                lastSyncedSha = entity.lastSyncedSha,
+                bundleId = entity.bundleId,
+                bundleName = entity.bundleName
             )
 
             trashMutex.withLock {
@@ -220,6 +263,8 @@ class ProjectWorkspaceManager @Inject constructor(
                 writeTrashIndexUnsafe(listOf(entry) + current)
             }
 
+            cachedStorageBytes.remove(projectId)
+            onProjectFilesChanged?.invoke(projectId)
             projectDao.deleteById(projectId)
             switchActiveProjectIfNeeded(projectId)
             entry
@@ -227,6 +272,8 @@ class ProjectWorkspaceManager @Inject constructor(
 
     suspend fun removeProjectFromListOnly(projectId: String) = withContext(Dispatchers.IO) {
         projectDao.getById(projectId) ?: return@withContext
+        cachedStorageBytes.remove(projectId)
+        onProjectFilesChanged?.invoke(projectId)
         projectDao.deleteById(projectId)
         switchActiveProjectIfNeeded(projectId)
     }
@@ -264,12 +311,18 @@ class ProjectWorkspaceManager @Inject constructor(
             linkedRepoName = entry.linkedRepoName,
             linkedBranch = entry.linkedBranch,
             lastSyncedSha = entry.lastSyncedSha,
-            updatedAt = System.currentTimeMillis()
+            updatedAt = System.currentTimeMillis(),
+            bundleId = entry.bundleId,
+            bundleName = entry.bundleName
         )
         projectDao.upsert(entity)
+        val restoredBytes = calculateStorageBytes(restoreDir)
+        cachedStorageBytes[entity.id] = restoredBytes
+        storageSizeVersion.value = storageSizeVersion.value + 1
+        onProjectFilesChanged?.invoke(entity.id)
         settingsDataStore.setActiveProjectId(entity.id)
         val overrides = settingsDataStore.projectValidationOverridesFlow.first()
-        entity.toDomain(overrides[entity.id])
+        entity.toDomain(overrides[entity.id], restoredBytes)
     }
 
     suspend fun permanentlyDeleteTrashItem(trashId: String) = withContext(Dispatchers.IO) {
@@ -320,6 +373,8 @@ class ProjectWorkspaceManager @Inject constructor(
         File(entity.rootPath).deleteRecursively()
         File(snapshotsRootDir, projectId).deleteRecursively()
         settingsDataStore.clearProjectState(projectId)
+        cachedStorageBytes.remove(projectId)
+        onProjectFilesChanged?.invoke(projectId)
         projectDao.deleteById(projectId)
         switchActiveProjectIfNeeded(projectId)
     }
@@ -715,12 +770,17 @@ class ProjectWorkspaceManager @Inject constructor(
         return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
     }
 
-    suspend fun upsertImportedProject(entity: ProjectEntity): AddonProject {
-        projectDao.upsert(entity)
-        settingsDataStore.setActiveProjectId(entity.id)
-        val overrides = settingsDataStore.projectValidationOverridesFlow.first()
-        return entity.toDomain(overrides[entity.id])
-    }
+    suspend fun upsertImportedProject(entity: ProjectEntity, setActive: Boolean = true): AddonProject =
+        withContext(Dispatchers.IO) {
+            projectDao.upsert(entity)
+            val bytes = calculateStorageBytes(File(entity.rootPath))
+            cachedStorageBytes[entity.id] = bytes
+            storageSizeVersion.value = storageSizeVersion.value + 1
+            onProjectFilesChanged?.invoke(entity.id)
+            if (setActive) settingsDataStore.setActiveProjectId(entity.id)
+            val overrides = settingsDataStore.projectValidationOverridesFlow.first()
+            entity.toDomain(overrides[entity.id], bytes)
+        }
 
     private fun pushUndo(action: FileUndoAction) {
         if (undoStack.size >= 25) undoStack.removeFirst()
@@ -728,12 +788,14 @@ class ProjectWorkspaceManager @Inject constructor(
     }
 
     private suspend fun touchProject(projectId: String) {
+        onProjectFilesChanged?.invoke(projectId)
         projectDao.getById(projectId)?.let {
+            scheduleStorageRefresh(projectId, it.rootPath)
             projectDao.upsert(it.copy(updatedAt = System.currentTimeMillis()))
         }
     }
 
-    private fun ProjectEntity.toDomain(valOverride: ProjectValidationOverride?): AddonProject {
+    private fun ProjectEntity.toDomain(valOverride: ProjectValidationOverride?, cachedBytes: Long = 0L): AddonProject {
         val mcVer = runCatching { MinecraftTargetVersion.valueOf(targetMcVersion) }
             .getOrElse { MinecraftTargetVersion.MC_1_21_0 }
         return AddonProject(
@@ -749,11 +811,13 @@ class ProjectWorkspaceManager @Inject constructor(
             linkedBranch = linkedBranch,
             lastSyncedSha = lastSyncedSha,
             updatedAt = updatedAt,
-            storageBytes = calculateStorageBytes(File(rootPath)),
+            storageBytes = cachedBytes,
             detectedVersionLabel = valOverride?.detectedVersionLabel?.takeIf { it.isNotBlank() },
             validationModeOverride = valOverride?.validationModeOverride,
             pinnedVersionOverride = valOverride?.pinnedVersionOverride,
-            ignoredRuleCodes = valOverride?.ignoredRuleCodes ?: emptySet()
+            ignoredRuleCodes = valOverride?.ignoredRuleCodes ?: emptySet(),
+            bundleId = bundleId,
+            bundleName = bundleName
         )
     }
 

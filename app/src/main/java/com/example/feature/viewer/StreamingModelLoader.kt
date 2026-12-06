@@ -3,6 +3,7 @@ package com.example.feature.viewer
 import android.util.JsonReader
 import android.util.JsonToken
 import android.util.MalformedJsonException
+import com.example.core.model.AnimationLoopMode
 import com.example.core.model.BoneAnimationChannel
 import com.example.core.model.ModelAnimation
 import com.example.core.model.ModelBone
@@ -1518,22 +1519,25 @@ object StreamingModelLoader {
         )
     }
 
-    // ---- Streaming animation parser (numeric keyframes + catmullrom + Molang) ----
+    // ---- Streaming animation parser (numeric keyframes + catmullrom/bezier/step + pre/post + Molang) ----
 
-    fun parseAnimationsString(rawJson: String): List<ModelAnimation> {
-        if (rawJson.isBlank()) return emptyList()
-        return parseAnimationsReader(StringReader(rawJson))
+    fun parseAnimationsString(rawJson: String, sourceFile: String = ""): List<ModelAnimation> {
+        val cleaned = rawJson.trimStart('\uFEFF')
+        if (cleaned.isBlank()) return emptyList()
+        return parseAnimationsReader(StringReader(cleaned), sourceFile)
     }
 
-    fun parseAnimationsFile(file: File): List<ModelAnimation> {
+    fun parseAnimationsFile(file: File, sourceFile: String = ""): List<ModelAnimation> {
         if (!file.exists()) return emptyList()
         return FileInputStream(file).use { fis ->
-            parseAnimationsReader(BufferedReader(InputStreamReader(fis, Charsets.UTF_8), 32 * 1024))
+            val raw = BufferedReader(InputStreamReader(fis, Charsets.UTF_8), 32 * 1024).readText().trimStart('\uFEFF')
+            if (raw.isBlank()) emptyList() else parseAnimationsReader(StringReader(raw), sourceFile)
         }
     }
 
-    fun parseAnimationsReader(reader: Reader): List<ModelAnimation> {
-        val jr = JsonReader(reader).apply { isLenient = true }
+    fun parseAnimationsReader(reader: Reader, sourceFile: String = ""): List<ModelAnimation> {
+        val lineReader = LineCountingReader(reader)
+        val jr = JsonReader(lineReader).apply { isLenient = true }
         val result = ArrayList<ModelAnimation>(8)
         return runCatching {
             if (jr.peek() != JsonToken.BEGIN_OBJECT) return emptyList()
@@ -1544,7 +1548,7 @@ object StreamingModelLoader {
                     while (jr.hasNext()) {
                         val animName = jr.nextName()
                         if (jr.peek() == JsonToken.BEGIN_OBJECT) {
-                            result += parseSingleAnimation(jr, animName)
+                            result += parseSingleAnimation(jr, animName, sourceFile)
                         } else jr.skipValue()
                     }
                     jr.endObject()
@@ -1559,18 +1563,39 @@ object StreamingModelLoader {
         }
     }
 
-    private fun parseSingleAnimation(jr: JsonReader, animName: String): ModelAnimation {
-        var loop = false
+    private fun parseSingleAnimation(jr: JsonReader, animName: String, sourceFile: String): ModelAnimation {
+        var loopMode = AnimationLoopMode.NONE
         var explicitLen = -1f
         var maxKeyframeTime = 0f
+        var overridePrev = false
+        var blendWeightExpr: String? = null
+        var animTimeUpdateExpr: String? = null
         val bones = LinkedHashMap<String, BoneAnimationChannel>()
+        val warnings = ArrayList<String>(4)
 
         jr.beginObject()
         while (jr.hasNext()) {
             when (jr.nextName()) {
                 "loop" -> {
-                    val s = readScalarString(jr)
-                    loop = s.equals("true", true) || s.equals("hold_on_last_frame", true)
+                    val s = readScalarString(jr)?.trim()
+                    loopMode = when {
+                        s.equals("true", true) -> AnimationLoopMode.LOOP
+                        s.equals("hold_on_last_frame", true) -> AnimationLoopMode.HOLD_ON_LAST_FRAME
+                        s.equals("false", true) || s.isNullOrBlank() -> AnimationLoopMode.NONE
+                        else -> {
+                            warnings += "Unsupported loop mode '$s'; treating as Once."
+                            AnimationLoopMode.NONE
+                        }
+                    }
+                }
+                "override_previous_animation" -> {
+                    overridePrev = readBooleanSafe(jr, false)
+                }
+                "blend_weight" -> {
+                    blendWeightExpr = readScalarString(jr)
+                }
+                "anim_time_update" -> {
+                    animTimeUpdateExpr = readScalarString(jr)
                 }
                 "animation_length" -> explicitLen = readFloatSafe(jr, -1f)
                 "bones" -> {
@@ -1579,10 +1604,13 @@ object StreamingModelLoader {
                         while (jr.hasNext()) {
                             val boneName = jr.nextName()
                             if (jr.peek() == JsonToken.BEGIN_OBJECT) {
-                                val (ch, boneMaxT) = parseAnimationBoneChannel(jr)
+                                val (ch, boneMaxT) = parseAnimationBoneChannel(jr, boneName, warnings)
                                 maxKeyframeTime = max(maxKeyframeTime, boneMaxT)
                                 bones[boneName] = ch
-                            } else jr.skipValue()
+                            } else {
+                                warnings += "Skipped non-object bone entry '$boneName'."
+                                jr.skipValue()
+                            }
                         }
                         jr.endObject()
                     } else jr.skipValue()
@@ -1596,10 +1624,25 @@ object StreamingModelLoader {
             maxKeyframeTime > 0f -> maxKeyframeTime
             else -> 2.0f
         }
-        return ModelAnimation(animName, loop, length, bones)
+        return ModelAnimation(
+            name = animName,
+            loop = loopMode == AnimationLoopMode.LOOP,
+            lengthSeconds = length,
+            bones = bones,
+            sourceFile = sourceFile,
+            loopMode = loopMode,
+            overridePreviousAnimation = overridePrev,
+            blendWeightExpr = blendWeightExpr,
+            animTimeUpdateExpr = animTimeUpdateExpr,
+            warnings = warnings.distinct()
+        )
     }
 
-    private fun parseAnimationBoneChannel(jr: JsonReader): Pair<BoneAnimationChannel, Float> {
+    private fun parseAnimationBoneChannel(
+        jr: JsonReader,
+        boneName: String,
+        warnings: MutableList<String>
+    ): Pair<BoneAnimationChannel, Float> {
         var rotNum = emptyMap<Float, List<Float>>()
         var posNum = emptyMap<Float, List<Float>>()
         var scaleNum = emptyMap<Float, List<Float>>()
@@ -1612,15 +1655,15 @@ object StreamingModelLoader {
         while (jr.hasNext()) {
             when (jr.nextName()) {
                 "rotation" -> {
-                    val (numMap, molList, mt) = parseChannelValues(jr, defaultVal = 0f)
+                    val (numMap, molList, mt) = parseChannelValues(jr, defaultVal = 0f, boneName = boneName, channel = "rotation", warnings = warnings)
                     rotNum = numMap; rotMol = molList; maxT = max(maxT, mt)
                 }
                 "position" -> {
-                    val (numMap, molList, mt) = parseChannelValues(jr, defaultVal = 0f)
+                    val (numMap, molList, mt) = parseChannelValues(jr, defaultVal = 0f, boneName = boneName, channel = "position", warnings = warnings)
                     posNum = numMap; posMol = molList; maxT = max(maxT, mt)
                 }
                 "scale" -> {
-                    val (numMap, molList, mt) = parseChannelValues(jr, defaultVal = 1f)
+                    val (numMap, molList, mt) = parseChannelValues(jr, defaultVal = 1f, boneName = boneName, channel = "scale", warnings = warnings)
                     scaleNum = numMap; scaleMol = molList; maxT = max(maxT, mt)
                 }
                 else -> jr.skipValue()
@@ -1640,11 +1683,25 @@ object StreamingModelLoader {
 
     private fun parseChannelValues(
         jr: JsonReader,
-        defaultVal: Float
+        defaultVal: Float,
+        boneName: String,
+        channel: String,
+        warnings: MutableList<String>
     ): Triple<Map<Float, List<Float>>, List<MolangKeyframe>, Float> {
         val numMap = LinkedHashMap<Float, List<Float>>()
         val molList = ArrayList<MolangKeyframe>(8)
         var maxT = 0f
+
+        fun pushScalarKeyframe(timeSec: Float, rawScalar: String, lerpMode: String) {
+            val f = rawScalar.toFloatOrNull()
+            if (f != null) {
+                val kx = if (channel == "scale") f else f
+                numMap[timeSec] = listOf(kx, kx, kx)
+                molList += MolangKeyframe(timeSec, constX = kx, constY = kx, constZ = kx, lerpMode = lerpMode)
+            } else {
+                molList += MolangKeyframe(timeSec, xExpr = rawScalar, yExpr = rawScalar, zExpr = rawScalar, lerpMode = lerpMode)
+            }
+        }
 
         when (jr.peek()) {
             JsonToken.BEGIN_ARRAY -> {
@@ -1656,13 +1713,7 @@ object StreamingModelLoader {
             }
             JsonToken.NUMBER, JsonToken.STRING -> {
                 val scalar = readScalarString(jr) ?: defaultVal.toString()
-                val f = scalar.toFloatOrNull()
-                if (f != null) {
-                    numMap[0f] = listOf(f, f, f)
-                    molList += MolangKeyframe(0f, constX = f, constY = f, constZ = f)
-                } else {
-                    molList += MolangKeyframe(0f, xExpr = scalar, yExpr = scalar, zExpr = scalar)
-                }
+                pushScalarKeyframe(0f, scalar, "linear")
             }
             JsonToken.BEGIN_OBJECT -> {
                 jr.beginObject()
@@ -1670,6 +1721,7 @@ object StreamingModelLoader {
                     val timeKey = jr.nextName()
                     val t = timeKey.toFloatOrNull()
                     if (t == null) {
+                        warnings += "Bone '$boneName'.$channel has non-numeric keyframe key '$timeKey'."
                         jr.skipValue(); continue
                     }
                     maxT = max(maxT, t)
@@ -1681,44 +1733,78 @@ object StreamingModelLoader {
                                 numMap[t] = listOf(kf.constX, kf.constY, kf.constZ)
                             }
                         }
+                        JsonToken.NUMBER, JsonToken.STRING -> {
+                            val scalar = readScalarString(jr) ?: defaultVal.toString()
+                            pushScalarKeyframe(t, scalar, "linear")
+                        }
                         JsonToken.BEGIN_OBJECT -> {
                             var lerpMode = "linear"
                             var postKf: MolangKeyframe? = null
+                            var preKf: MolangKeyframe? = null
                             jr.beginObject()
                             while (jr.hasNext()) {
                                 when (jr.nextName()) {
-                                    "post" -> {
-                                        postKf = if (jr.peek() == JsonToken.BEGIN_ARRAY) {
-                                            readMolangTriple(jr, t, lerpMode, defaultVal)
-                                        } else {
-                                            val s = readScalarString(jr) ?: defaultVal.toString()
-                                            val f = s.toFloatOrNull()
-                                            if (f != null) MolangKeyframe(t, constX = f, constY = f, constZ = f, lerpMode = lerpMode)
-                                            else MolangKeyframe(t, xExpr = s, yExpr = s, zExpr = s, lerpMode = lerpMode)
-                                        }
+                                    "post", "vector" -> {
+                                        postKf = readPreOrPostValue(jr, t, lerpMode, defaultVal)
                                     }
-                                    "lerp_mode" -> lerpMode = readScalarString(jr) ?: "linear"
+                                    "pre" -> {
+                                        preKf = readPreOrPostValue(jr, t, lerpMode, defaultVal)
+                                    }
+                                    "lerp_mode" -> lerpMode = (readScalarString(jr) ?: "linear").lowercase()
                                     else -> jr.skipValue()
                                 }
                             }
                             jr.endObject()
-                            postKf?.let { pk ->
-                                val updated = pk.copy(lerpMode = lerpMode)
+                            val chosen = postKf ?: preKf
+                            if (chosen != null) {
+                                val updated = chosen.copy(
+                                    lerpMode = lerpMode,
+                                    hasPre = preKf != null,
+                                    preXExpr = preKf?.xExpr,
+                                    preYExpr = preKf?.yExpr,
+                                    preZExpr = preKf?.zExpr,
+                                    preConstX = preKf?.constX ?: chosen.constX,
+                                    preConstY = preKf?.constY ?: chosen.constY,
+                                    preConstZ = preKf?.constZ ?: chosen.constZ
+                                )
                                 molList += updated
-                                if (updated.xExpr == null && updated.yExpr == null && updated.zExpr == null) {
+                                if (updated.xExpr == null && updated.yExpr == null && updated.zExpr == null && !updated.hasPre) {
                                     numMap[t] = listOf(updated.constX, updated.constY, updated.constZ)
                                 }
+                            } else {
+                                warnings += "Bone '$boneName'.$channel @ ${t}s has empty keyframe object."
                             }
                         }
-                        else -> jr.skipValue()
+                        else -> {
+                            warnings += "Bone '$boneName'.$channel @ ${t}s has unexpected token."
+                            jr.skipValue()
+                        }
                     }
                 }
                 jr.endObject()
             }
-            else -> jr.skipValue()
+            else -> {
+                warnings += "Bone '$boneName'.$channel has unsupported value shape."
+                jr.skipValue()
+            }
         }
         molList.sortBy { it.timeSec }
         return Triple(numMap, molList, maxT)
+    }
+
+    private fun readPreOrPostValue(
+        jr: JsonReader,
+        timeSec: Float,
+        lerpMode: String,
+        defaultVal: Float
+    ): MolangKeyframe = when (jr.peek()) {
+        JsonToken.BEGIN_ARRAY -> readMolangTriple(jr, timeSec, lerpMode, defaultVal)
+        else -> {
+            val s = readScalarString(jr) ?: defaultVal.toString()
+            val f = s.toFloatOrNull()
+            if (f != null) MolangKeyframe(timeSec, constX = f, constY = f, constZ = f, lerpMode = lerpMode)
+            else MolangKeyframe(timeSec, xExpr = s, yExpr = s, zExpr = s, lerpMode = lerpMode)
+        }
     }
 
     private fun readMolangTriple(

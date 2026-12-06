@@ -16,7 +16,9 @@ data class ProjectEntity(
     val linkedRepoName: String? = null,
     val linkedBranch: String? = null,
     val lastSyncedSha: String? = null,
-    val updatedAt: Long = System.currentTimeMillis()
+    val updatedAt: Long = System.currentTimeMillis(),
+    val bundleId: String? = null,
+    val bundleName: String? = null
 )
 
 @Entity(tableName = "snapshots")

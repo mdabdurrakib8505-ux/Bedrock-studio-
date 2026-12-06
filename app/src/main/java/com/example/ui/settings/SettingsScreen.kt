@@ -17,6 +17,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.RestoreFromTrash
 import androidx.compose.material.icons.filled.Search
@@ -72,9 +73,11 @@ fun SettingsScreen(viewModel: SettingsViewModel = hiltViewModel()) {
     val isFetchingModels by viewModel.isFetchingModels.collectAsStateWithLifecycle()
     val fetchError by viewModel.fetchModelsError.collectAsStateWithLifecycle()
     val testStatus by viewModel.testStatus.collectAsStateWithLifecycle()
+    val diagnostics by viewModel.diagnosticsFlow.collectAsStateWithLifecycle()
 
     var searchQuery by remember { mutableStateOf("") }
     var showModelManager by remember { mutableStateOf(false) }
+    var showDiagnostics by remember { mutableStateOf(false) }
 
     val knownVersions = remember { viewModel.getKnownValidationVersions() }
     val latestVer = remember { viewModel.getLatestValidationVersion() }
@@ -429,6 +432,49 @@ fun SettingsScreen(viewModel: SettingsViewModel = hiltViewModel()) {
                 }
             }
         }
+
+        // 7. DIAGNOSTICS & FREEZE RECOVERY
+        if (matches("diagnostics", "freeze", "stall", "memory", "watchdog", "bug", "report", "crash", "worker", "reset")) {
+            Card(modifier = Modifier.fillMaxWidth().testTag("diagnostics_settings_card")) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Default.BugReport, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Text("Diagnostics & Freeze Recovery", fontWeight = FontWeight.SemiBold)
+                    }
+                    val latestMem = diagnostics.memoryHistory.lastOrNull()
+                    val memLabel = if (latestMem != null) {
+                        "Heap ${String.format(Locale.US, "%.1f", latestMem.heapUsedMb)} MB • Native ${String.format(Locale.US, "%.1f", latestMem.nativeHeapMb)} MB"
+                    } else {
+                        "Sampling runtime memory..."
+                    }
+                    Text(
+                        "$memLabel • Stalls (>200ms): ${diagnostics.mainThreadStalls.size} (max ${diagnostics.maxObservedStallMs}ms) • Jobs: ${diagnostics.activeJobs.size}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Button(
+                            onClick = { showDiagnostics = true },
+                            modifier = Modifier.testTag("open_diagnostics_btn")
+                        ) {
+                            Text("Open Diagnostics")
+                        }
+                        OutlinedButton(
+                            onClick = { viewModel.resetUiState() },
+                            modifier = Modifier.testTag("settings_reset_ui_btn")
+                        ) {
+                            Text("Reset UI State")
+                        }
+                        OutlinedButton(
+                            onClick = { viewModel.restartBackgroundWorkers() },
+                            modifier = Modifier.testTag("settings_restart_workers_btn")
+                        ) {
+                            Text("Restart Workers")
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if (showModelManager) {
@@ -461,6 +507,18 @@ fun SettingsScreen(viewModel: SettingsViewModel = hiltViewModel()) {
             onTest = { p, k -> viewModel.testProfile(p, k) },
             onSave = { p, k -> viewModel.saveProfile(p, k) },
             onDismiss = { viewModel.dismissModelEditor() }
+        )
+    }
+
+    if (showDiagnostics) {
+        DiagnosticsDialog(
+            snapshot = diagnostics,
+            onSampleNow = { viewModel.sampleDiagnostics() },
+            onBuildReport = { viewModel.buildRedactedDiagnosticsReport() },
+            onExportProblemZip = { viewModel.exportProblemBundleZip() },
+            onResetUiState = { viewModel.resetUiState() },
+            onRestartWorkers = { viewModel.restartBackgroundWorkers() },
+            onDismiss = { showDiagnostics = false }
         )
     }
 }

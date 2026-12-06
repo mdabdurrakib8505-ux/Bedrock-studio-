@@ -91,12 +91,19 @@ data class BakedModelMesh(
         scratchRot: FloatArray = FloatArray(3),
         scratchPos: FloatArray = FloatArray(3),
         scratchScale: FloatArray = FloatArray(3),
-        visited: IntArray = IntArray(bones.size)
+        visited: IntArray = IntArray(bones.size),
+        previousAnimation: ModelAnimation? = null,
+        previousTimeSec: Float = 0f,
+        blendWeight: Float = 1f
     ) {
         for (i in bones.indices) visited[i] = 0
         for (i in bones.indices) {
             if (visited[i] == 0) {
-                resolveBone(i, animation, animTimeSec, molangContext, hiddenBoneMask, outMatrices, scratchLocal, scratchRot, scratchPos, scratchScale, visited)
+                resolveBone(
+                    i, animation, animTimeSec, molangContext, hiddenBoneMask, outMatrices,
+                    scratchLocal, scratchRot, scratchPos, scratchScale, visited,
+                    previousAnimation, previousTimeSec, blendWeight
+                )
             }
         }
     }
@@ -112,7 +119,10 @@ data class BakedModelMesh(
         scratchRot: FloatArray,
         scratchPos: FloatArray,
         scratchScale: FloatArray,
-        visited: IntArray
+        visited: IntArray,
+        previousAnimation: ModelAnimation?,
+        previousTimeSec: Float,
+        blendWeight: Float
     ) {
         if (visited[idx] == 2) return
         if (visited[idx] == 1) {
@@ -125,7 +135,11 @@ data class BakedModelMesh(
         val bone = bones[idx]
         val parentIdx = bone.parentIndex
         if (parentIdx in bones.indices && visited[parentIdx] != 2) {
-            resolveBone(parentIdx, animation, animTimeSec, molangContext, hiddenBoneMask, outMatrices, scratchLocal, scratchRot, scratchPos, scratchScale, visited)
+            resolveBone(
+                parentIdx, animation, animTimeSec, molangContext, hiddenBoneMask, outMatrices,
+                scratchLocal, scratchRot, scratchPos, scratchScale, visited,
+                previousAnimation, previousTimeSec, blendWeight
+            )
         }
 
         val off = idx * 16
@@ -137,29 +151,68 @@ data class BakedModelMesh(
             return
         }
 
-        val ch = animation?.bones?.get(bone.name)
+        val ch = animation?.findBoneChannel(bone.name)
         scratchRot[0] = 0f; scratchRot[1] = 0f; scratchRot[2] = 0f
         scratchPos[0] = 0f; scratchPos[1] = 0f; scratchPos[2] = 0f
         scratchScale[0] = 1f; scratchScale[1] = 1f; scratchScale[2] = 1f
 
         val hasRot = MolangEvaluator.sampleChannel(ch, MolangEvaluator.ChannelKind.ROTATION, animTimeSec, molangContext, scratchRot)
         val hasPos = MolangEvaluator.sampleChannel(ch, MolangEvaluator.ChannelKind.POSITION, animTimeSec, molangContext, scratchPos)
-        MolangEvaluator.sampleChannel(ch, MolangEvaluator.ChannelKind.SCALE, animTimeSec, molangContext, scratchScale)
+        val hasScale = MolangEvaluator.sampleChannel(ch, MolangEvaluator.ChannelKind.SCALE, animTimeSec, molangContext, scratchScale)
 
-        val rx = bone.rotX + bone.bindRotX + if (hasRot) scratchRot[0] else 0f
-        val ry = bone.rotY + bone.bindRotY + if (hasRot) scratchRot[1] else 0f
-        val rz = bone.rotZ + bone.bindRotZ + if (hasRot) scratchRot[2] else 0f
+        var rxDelta = if (hasRot) scratchRot[0] else 0f
+        var ryDelta = if (hasRot) scratchRot[1] else 0f
+        var rzDelta = if (hasRot) scratchRot[2] else 0f
+        var tx = if (hasPos) scratchPos[0] else 0f
+        var ty = if (hasPos) scratchPos[1] else 0f
+        var tz = if (hasPos) scratchPos[2] else 0f
+        var sx = if (hasScale) scratchScale[0] else 1f
+        var sy = if (hasScale) scratchScale[1] else 1f
+        var sz = if (hasScale) scratchScale[2] else 1f
 
-        val tx = if (hasPos) scratchPos[0] else 0f
-        val ty = if (hasPos) scratchPos[1] else 0f
-        val tz = if (hasPos) scratchPos[2] else 0f
+        val w = blendWeight.coerceIn(0f, 1f)
+        if (previousAnimation != null && w < 0.999f && !(animation?.overridePreviousAnimation == true)) {
+            val prevCh = previousAnimation.findBoneChannel(bone.name)
+            if (prevCh != null) {
+                val pRot = FloatArray(3)
+                val pPos = FloatArray(3)
+                val pScale = floatArrayOf(1f, 1f, 1f)
+                val pHasRot = MolangEvaluator.sampleChannel(prevCh, MolangEvaluator.ChannelKind.ROTATION, previousTimeSec, molangContext, pRot)
+                val pHasPos = MolangEvaluator.sampleChannel(prevCh, MolangEvaluator.ChannelKind.POSITION, previousTimeSec, molangContext, pPos)
+                val pHasScale = MolangEvaluator.sampleChannel(prevCh, MolangEvaluator.ChannelKind.SCALE, previousTimeSec, molangContext, pScale)
+                val prx = if (pHasRot) pRot[0] else 0f
+                val pry = if (pHasRot) pRot[1] else 0f
+                val prz = if (pHasRot) pRot[2] else 0f
+                rxDelta = prx + (rxDelta - prx) * w
+                ryDelta = pry + (ryDelta - pry) * w
+                rzDelta = prz + (rzDelta - prz) * w
+
+                val ptx = if (pHasPos) pPos[0] else 0f
+                val pty = if (pHasPos) pPos[1] else 0f
+                val ptz = if (pHasPos) pPos[2] else 0f
+                tx = ptx + (tx - ptx) * w
+                ty = pty + (ty - pty) * w
+                tz = ptz + (tz - ptz) * w
+
+                val psx = if (pHasScale) pScale[0] else 1f
+                val psy = if (pHasScale) pScale[1] else 1f
+                val psz = if (pHasScale) pScale[2] else 1f
+                sx = psx + (sx - psx) * w
+                sy = psy + (sy - psy) * w
+                sz = psz + (sz - psz) * w
+            }
+        }
+
+        val rx = bone.rotX + bone.bindRotX + rxDelta
+        val ry = bone.rotY + bone.bindRotY + ryDelta
+        val rz = bone.rotZ + bone.bindRotZ + rzDelta
 
         buildPivotTrsMatrix(
             out = scratchLocal,
             px = bone.pivotX, py = bone.pivotY, pz = bone.pivotZ,
             tx = tx, ty = ty, tz = tz,
             rxDeg = rx, ryDeg = ry, rzDeg = rz,
-            sx = scratchScale[0], sy = scratchScale[1], sz = scratchScale[2]
+            sx = sx, sy = sy, sz = sz
         )
 
         if (parentIdx in bones.indices) {

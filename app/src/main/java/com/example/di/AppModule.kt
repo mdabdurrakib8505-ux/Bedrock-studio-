@@ -49,7 +49,7 @@ object AppModule {
     @Singleton
     fun provideStudioDatabase(@ApplicationContext context: Context): StudioDatabase =
         Room.databaseBuilder(context, StudioDatabase::class.java, "bedrock_studio.db")
-            .fallbackToDestructiveMigration(dropAllTables = true)
+            .addMigrations(StudioDatabase.MIGRATION_2_3)
             .build()
 
     @Provides fun provideProjectDao(db: StudioDatabase): ProjectDao = db.projectDao()

@@ -50,11 +50,18 @@ import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PlayArrow
@@ -141,6 +148,14 @@ fun ProjectsScreen(
     var pendingSafExport by remember { mutableStateOf<Pair<ExportFormat, Boolean>?>(null) }
     var pendingBackupDelete by remember { mutableStateOf<Triple<AddonProject, ExportFormat, Boolean>?>(null) }
     var sortMenuExpanded by remember { mutableStateOf(false) }
+    var expandedBundles by remember { mutableStateOf<Set<String>>(emptySet()) }
+
+    LaunchedEffect(state.activeProject?.bundleId) {
+        val activeBundleId = state.activeProject?.bundleId
+        if (!activeBundleId.isNullOrBlank()) {
+            expandedBundles = expandedBundles + activeBundleId
+        }
+    }
 
     LaunchedEffect(state.statusMessage) {
         state.statusMessage?.let { msg ->
@@ -181,6 +196,12 @@ fun ProjectsScreen(
         if (uri != null) {
             val name = queryDisplayName(context, uri) ?: "imported_addon.mcaddon"
             viewModel.handleIncomingImport(uri, name, intoActiveProject = false)
+        }
+    }
+
+    val folderImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri: Uri? ->
+        if (uri != null) {
+            viewModel.handleIncomingFolderTree(uri)
         }
     }
 
@@ -239,10 +260,17 @@ fun ProjectsScreen(
             ) {
                 Text("Projects", style = MaterialTheme.typography.headlineSmall)
                 Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    IconButton(onClick = {
-                        importPicker.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
-                    }) {
+                    IconButton(
+                        onClick = { importPicker.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) },
+                        modifier = Modifier.testTag("import_archive_btn")
+                    ) {
                         Icon(Icons.Default.FileOpen, contentDescription = "Import mcaddon or zip")
+                    }
+                    IconButton(
+                        onClick = { folderImportLauncher.launch(null) },
+                        modifier = Modifier.testTag("import_folder_btn")
+                    ) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = "Import folder")
                     }
                     IconButton(onClick = {
                         cloudBackupLauncher.launch("bedrock_studio_backup.bsbackup")
@@ -306,7 +334,8 @@ fun ProjectsScreen(
             if (state.projects.isEmpty()) {
                 EmptyWorkspaceCard(
                     onCreate = { showCreateProject = true },
-                    onImport = { importPicker.launch(arrayOf("*/*")) }
+                    onImport = { importPicker.launch(arrayOf("*/*")) },
+                    onImportFolder = { folderImportLauncher.launch(null) }
                 )
                 return@Column
             }
@@ -335,103 +364,111 @@ fun ProjectsScreen(
                 }
             }
 
-            // Project Selector Chips / Cards with 48dp touch-target Cross (X) and Overflow menu
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(state.projects, key = { it.id }) { proj ->
-                    val selected = proj.id == state.activeProject?.id
-                    val checked = proj.id in state.selectedProjectIds
-                    var menuOpen by remember { mutableStateOf(false) }
-
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
-                        border = if (selected) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
-                        modifier = Modifier.testTag("project_chip_${proj.id}")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(start = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            if (state.projectMultiSelectMode) {
-                                IconButton(
-                                    onClick = { viewModel.toggleSelectProjectId(proj.id) },
-                                    modifier = Modifier.minimumInteractiveComponentSize()
-                                ) {
-                                    Icon(
-                                        if (checked) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
-                                        contentDescription = "Select ${proj.name}"
-                                    )
-                                }
-                            }
-                            Column(
-                                modifier = Modifier
-                                    .clickable {
-                                        if (state.projectMultiSelectMode) viewModel.toggleSelectProjectId(proj.id)
-                                        else viewModel.selectProject(proj.id)
-                                    }
-                                    .padding(vertical = 6.dp, horizontal = 4.dp)
-                            ) {
-                                Text(
-                                    text = proj.name,
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = "${formatBytes(proj.storageBytes)}${if (proj.linkedRepoName != null) " • Git" else ""}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+            // Project & Bundle Selector Strip (bundles render as expandable headers with independent children)
+            val selectorEntries = remember(state.projects) { buildProjectSelectorEntries(state.projects) }
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                selectorEntries.forEach { entry ->
+                    when (entry) {
+                        is ProjectSelectorEntry.Standalone -> {
+                            item(key = "proj_${entry.project.id}") {
+                                ProjectSelectorCard(
+                                    proj = entry.project,
+                                    selected = entry.project.id == state.activeProject?.id,
+                                    multiSelectMode = state.projectMultiSelectMode,
+                                    checked = entry.project.id in state.selectedProjectIds,
+                                    onSelect = { viewModel.selectProject(entry.project.id) },
+                                    onToggleSelect = { viewModel.toggleSelectProjectId(entry.project.id) },
+                                    onOverview = { viewModel.openProjectOverview(entry.project.id) },
+                                    onRename = { viewModel.openRenameProject(entry.project) },
+                                    onDuplicate = { viewModel.duplicateProject(entry.project.id) },
+                                    onSelectMultiple = {
+                                        if (!state.projectMultiSelectMode) viewModel.toggleProjectMultiSelect()
+                                        viewModel.toggleSelectProjectId(entry.project.id)
+                                    },
+                                    onRemove = { viewModel.requestRemoveProject(entry.project) }
                                 )
                             }
-                            Box {
-                                IconButton(
-                                    onClick = { menuOpen = true },
-                                    modifier = Modifier
-                                        .minimumInteractiveComponentSize()
-                                        .testTag("project_menu_${proj.id}")
+                        }
+                        is ProjectSelectorEntry.Bundle -> {
+                            item(key = "bundle_${entry.bundleId}") {
+                                val isExpanded = entry.bundleId in expandedBundles
+                                val hasActiveChild = entry.children.any { it.id == state.activeProject?.id }
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
+                                    border = if (hasActiveChild) BorderStroke(1.2.dp, MaterialTheme.colorScheme.primary) else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    modifier = Modifier.testTag("bundle_card_${entry.bundleId}")
                                 ) {
-                                    Icon(Icons.Default.MoreVert, contentDescription = "Options for ${proj.name}", modifier = Modifier.size(18.dp))
-                                }
-                                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                                    DropdownMenuItem(
-                                        text = { Text("Overview") },
-                                        leadingIcon = { Icon(Icons.Default.Info, null) },
-                                        onClick = { menuOpen = false; viewModel.openProjectOverview(proj.id) }
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Rename") },
-                                        leadingIcon = { Icon(Icons.Default.DriveFileRenameOutline, null) },
-                                        onClick = { menuOpen = false; viewModel.openRenameProject(proj) }
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Duplicate") },
-                                        leadingIcon = { Icon(Icons.Default.ContentCopy, null) },
-                                        onClick = { menuOpen = false; viewModel.duplicateProject(proj.id) }
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Select Multiple") },
-                                        leadingIcon = { Icon(Icons.Default.CheckBox, null) },
-                                        onClick = {
-                                            menuOpen = false
-                                            if (!state.projectMultiSelectMode) viewModel.toggleProjectMultiSelect()
-                                            viewModel.toggleSelectProjectId(proj.id)
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = MaterialTheme.colorScheme.secondaryContainer,
+                                            modifier = Modifier
+                                                .clickable {
+                                                    expandedBundles = if (isExpanded) {
+                                                        expandedBundles - entry.bundleId
+                                                    } else {
+                                                        expandedBundles + entry.bundleId
+                                                    }
+                                                }
+                                                .testTag("bundle_toggle_${entry.bundleId}")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Icon(Icons.Default.Inventory2, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                                                Column {
+                                                    Text(
+                                                        text = entry.bundleName,
+                                                        style = MaterialTheme.typography.labelLarge,
+                                                        fontWeight = FontWeight.Bold,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                    Text(
+                                                        text = "Bundle • ${entry.children.size} add-on(s)",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                                Icon(
+                                                    if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                                    contentDescription = if (isExpanded) "Collapse bundle" else "Expand bundle",
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
                                         }
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Remove") },
-                                        leadingIcon = { Icon(Icons.Default.Delete, null) },
-                                        onClick = { menuOpen = false; viewModel.requestRemoveProject(proj) }
-                                    )
+                                        if (isExpanded) {
+                                            entry.children.forEach { child ->
+                                                ProjectSelectorCard(
+                                                    proj = child,
+                                                    selected = child.id == state.activeProject?.id,
+                                                    multiSelectMode = state.projectMultiSelectMode,
+                                                    checked = child.id in state.selectedProjectIds,
+                                                    onSelect = { viewModel.selectProject(child.id) },
+                                                    onToggleSelect = { viewModel.toggleSelectProjectId(child.id) },
+                                                    onOverview = { viewModel.openProjectOverview(child.id) },
+                                                    onRename = { viewModel.openRenameProject(child) },
+                                                    onDuplicate = { viewModel.duplicateProject(child.id) },
+                                                    onSelectMultiple = {
+                                                        if (!state.projectMultiSelectMode) viewModel.toggleProjectMultiSelect()
+                                                        viewModel.toggleSelectProjectId(child.id)
+                                                    },
+                                                    onRemove = { viewModel.requestRemoveProject(child) }
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
-                            }
-                            IconButton(
-                                onClick = { viewModel.requestRemoveProject(proj) },
-                                modifier = Modifier
-                                    .minimumInteractiveComponentSize()
-                                    .testTag("remove_project_${proj.id}")
-                            ) {
-                                Icon(Icons.Default.Close, contentDescription = "Remove ${proj.name}", modifier = Modifier.size(18.dp))
                             }
                         }
                     }
@@ -632,6 +669,16 @@ fun ProjectsScreen(
                 showCreateProject = false
                 viewModel.createProject(name, desc, tmpl, ver)
             }
+        )
+    }
+
+    state.pendingArchiveScan?.let { scan ->
+        ArchiveContentsDialog(
+            scan = scan,
+            onImport = { updatedPairs, updatedPacks, createBundle, bundleName ->
+                viewModel.confirmArchiveScanImport(scan, updatedPairs, updatedPacks, createBundle, bundleName)
+            },
+            onCancel = { viewModel.cancelArchiveScanImport() }
         )
     }
 
@@ -865,13 +912,14 @@ fun ProjectsScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun EmptyWorkspaceCard(onCreate: () -> Unit, onImport: () -> Unit) {
+private fun EmptyWorkspaceCard(onCreate: () -> Unit, onImport: () -> Unit, onImportFolder: () -> Unit) {
     Card(
         modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
     ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(modifier = Modifier.padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Image(
                 painter = painterResource(id = R.drawable.img_studio_hero),
                 contentDescription = "Bedrock Studio workspace illustration",
@@ -880,17 +928,150 @@ private fun EmptyWorkspaceCard(onCreate: () -> Unit, onImport: () -> Unit) {
             )
             Text("Welcome to Bedrock Studio", style = MaterialTheme.typography.headlineSmall)
             Text(
-                "Create a paired Behavior + Resource Pack from templates or import an existing .mcaddon, .mcpack, or .bbmodel.",
+                "Create a paired Behavior + Resource Pack from templates or import an existing .mcaddon, .mcpack, folder, or .bbmodel.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Button(onClick = onCreate, modifier = Modifier.testTag("empty_create_project_btn")) {
                     Text("New Project")
                 }
                 OutlinedButton(onClick = onImport) {
-                    Text("Import Add-on")
+                    Text("Import Archive")
                 }
+                OutlinedButton(onClick = onImportFolder) {
+                    Text("Import Folder")
+                }
+            }
+        }
+    }
+}
+
+private sealed interface ProjectSelectorEntry {
+    data class Standalone(val project: AddonProject) : ProjectSelectorEntry
+    data class Bundle(val bundleId: String, val bundleName: String, val children: List<AddonProject>) : ProjectSelectorEntry
+}
+
+private fun buildProjectSelectorEntries(projects: List<AddonProject>): List<ProjectSelectorEntry> {
+    val result = mutableListOf<ProjectSelectorEntry>()
+    val seenBundles = mutableSetOf<String>()
+    val byBundle = projects.filter { !it.bundleId.isNullOrBlank() }.groupBy { it.bundleId!! }
+    projects.forEach { proj ->
+        val bId = proj.bundleId?.takeIf { it.isNotBlank() }
+        if (bId == null) {
+            result.add(ProjectSelectorEntry.Standalone(proj))
+        } else if (seenBundles.add(bId)) {
+            val children = byBundle[bId].orEmpty()
+            val label = children.firstNotNullOfOrNull { it.bundleName?.takeIf(String::isNotBlank) } ?: "Addon Bundle"
+            result.add(ProjectSelectorEntry.Bundle(bId, label, children))
+        }
+    }
+    return result
+}
+
+@Composable
+private fun ProjectSelectorCard(
+    proj: AddonProject,
+    selected: Boolean,
+    multiSelectMode: Boolean,
+    checked: Boolean,
+    onSelect: () -> Unit,
+    onToggleSelect: () -> Unit,
+    onOverview: () -> Unit,
+    onRename: () -> Unit,
+    onDuplicate: () -> Unit,
+    onSelectMultiple: () -> Unit,
+    onRemove: () -> Unit
+) {
+    var menuOpen by remember { mutableStateOf(false) }
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+        border = if (selected) BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary) else null,
+        modifier = Modifier.testTag("project_chip_${proj.id}")
+    ) {
+        Row(
+            modifier = Modifier.padding(start = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (multiSelectMode) {
+                IconButton(
+                    onClick = onToggleSelect,
+                    modifier = Modifier.minimumInteractiveComponentSize()
+                ) {
+                    Icon(
+                        if (checked) Icons.Default.CheckBox else Icons.Default.CheckBoxOutlineBlank,
+                        contentDescription = "Select ${proj.name}"
+                    )
+                }
+            }
+            Column(
+                modifier = Modifier
+                    .clickable {
+                        if (multiSelectMode) onToggleSelect() else onSelect()
+                    }
+                    .padding(vertical = 6.dp, horizontal = 4.dp)
+            ) {
+                Text(
+                    text = proj.name,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${formatBytes(proj.storageBytes)}${if (proj.linkedRepoName != null) " • Git" else ""}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Box {
+                IconButton(
+                    onClick = { menuOpen = true },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("project_menu_${proj.id}")
+                ) {
+                    Icon(Icons.Default.MoreVert, contentDescription = "Options for ${proj.name}", modifier = Modifier.size(18.dp))
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text("Overview") },
+                        leadingIcon = { Icon(Icons.Default.Info, null) },
+                        onClick = { menuOpen = false; onOverview() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Rename") },
+                        leadingIcon = { Icon(Icons.Default.DriveFileRenameOutline, null) },
+                        onClick = { menuOpen = false; onRename() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Duplicate") },
+                        leadingIcon = { Icon(Icons.Default.ContentCopy, null) },
+                        onClick = { menuOpen = false; onDuplicate() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Select Multiple") },
+                        leadingIcon = { Icon(Icons.Default.CheckBox, null) },
+                        onClick = { menuOpen = false; onSelectMultiple() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Remove") },
+                        leadingIcon = { Icon(Icons.Default.Delete, null) },
+                        onClick = { menuOpen = false; onRemove() }
+                    )
+                }
+            }
+            IconButton(
+                onClick = onRemove,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("remove_project_${proj.id}")
+            ) {
+                Icon(Icons.Default.Close, contentDescription = "Remove ${proj.name}", modifier = Modifier.size(18.dp))
             }
         }
     }
@@ -997,7 +1178,7 @@ private fun queryDisplayName(context: android.content.Context, uri: Uri): String
     }
 }
 
-private fun formatBytes(bytes: Long): String = when {
+internal fun formatBytes(bytes: Long): String = when {
     bytes < 1024 -> "${bytes}B"
     bytes < 1024 * 1024 -> "${bytes / 1024}KB"
     else -> String.format(java.util.Locale.US, "%.1fMB", bytes / (1024.0 * 1024.0))

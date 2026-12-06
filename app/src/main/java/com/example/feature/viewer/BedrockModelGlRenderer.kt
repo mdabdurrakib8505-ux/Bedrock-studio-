@@ -6,6 +6,7 @@ import android.opengl.GLSurfaceView
 import android.opengl.GLUtils
 import android.opengl.Matrix
 import com.example.BuildConfig
+import com.example.core.diagnostics.StudioDiagnostics
 import com.example.core.model.ModelAnimation
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -103,6 +104,9 @@ class BedrockModelGlRenderer(
 
     @Volatile var activeAnimation: ModelAnimation? = null
     @Volatile var animationTimeSec: Float = 0f
+    @Volatile var previousAnimation: ModelAnimation? = null
+    @Volatile var previousTimeSec: Float = 0f
+    @Volatile var blendWeight: Float = 1f
     @Volatile var pendingScreenshotCallback: ((Bitmap) -> Unit)? = null
 
     @Volatile var modelRadius: Float = 18f
@@ -127,6 +131,11 @@ class BedrockModelGlRenderer(
     private var lastAppliedMipmaps = false
 
     private val molangContext = MolangContext()
+    @Volatile private var externalMolangVars: Map<String, Float> = emptyMap()
+
+    fun updateMolangVariables(vars: Map<String, Float>) {
+        externalMolangVars = HashMap(vars)
+    }
 
     // GL handles
     private var modelProgram = 0
@@ -380,6 +389,7 @@ class BedrockModelGlRenderer(
 
         uploadStaticHelpers()
         gridDirty = true
+        reportGlResourceCounts()
 
         // Mark mesh + texture dirty so backgrounding / EGL context recreation cleanly re-uploads both
         if (pendingMesh.get() != null || uploadedMesh != null) {
@@ -485,6 +495,14 @@ class BedrockModelGlRenderer(
             val boneCount = mesh.boneCount.coerceAtLeast(1)
             if (mesh.bones.isNotEmpty()) {
                 molangContext.animTime = animationTimeSec
+                val ext = externalMolangVars
+                if (ext.isNotEmpty()) {
+                    molangContext.variables.clear()
+                    molangContext.variables.putAll(ext)
+                }
+                val effBlend = activeAnimation?.blendWeightExpr?.takeIf { it.isNotBlank() }?.let { expr ->
+                    (blendWeight * MolangEvaluator.evaluate(expr, molangContext).coerceIn(0f, 1f))
+                } ?: blendWeight
                 mesh.computeBoneWorldMatrices(
                     animation = activeAnimation,
                     animTimeSec = animationTimeSec,
@@ -495,7 +513,10 @@ class BedrockModelGlRenderer(
                     scratchRot = scratchRot,
                     scratchPos = scratchPos,
                     scratchScale = scratchScale,
-                    visited = scratchVisited
+                    visited = scratchVisited,
+                    previousAnimation = previousAnimation,
+                    previousTimeSec = previousTimeSec,
+                    blendWeight = effBlend
                 )
             } else {
                 BakedModelMesh.setIdentity(boneMatrices, 0)
@@ -758,6 +779,12 @@ class BedrockModelGlRenderer(
         }
 
         checkGlError("uploadMeshBuffers")
+        reportGlResourceCounts()
+        StudioDiagnostics.setDirectBufferBytes(
+            (mesh.nativeBytesEstimate) +
+                ((boneMatrixDirectBuffer?.capacity() ?: 0) * 4L) +
+                ((cpuSkinnedBuffer?.capacity() ?: 0) * 4L)
+        )
         pushStatsSnapshot(System.nanoTime())
     }
 
@@ -819,6 +846,7 @@ class BedrockModelGlRenderer(
                 null
             }
             checkGlError("uploadTextureBitmap")
+            reportGlResourceCounts()
         } finally {
             if (!bmp.isRecycled) bmp.recycle()
         }
@@ -940,6 +968,19 @@ class BedrockModelGlRenderer(
 
         if (modelProgram != 0) { GLES30.glDeleteProgram(modelProgram); modelProgram = 0 }
         if (lineProgram != 0) { GLES30.glDeleteProgram(lineProgram); lineProgram = 0 }
+        boneMatrixDirectBuffer = null
+        cpuSkinnedBuffer = null
+        cpuSkinnedVerts = null
+        reportGlResourceCounts()
+        StudioDiagnostics.setDirectBufferBytes(0L)
+    }
+
+    private fun reportGlResourceCounts() {
+        val vbos = listOf(vbo, gridVbo, steveVbo, locatorVbo).count { it != 0 }
+        val ebos = listOf(triEbo, edgeEbo).count { it != 0 }
+        val textures = listOf(modelTextureId, boneTexId, boneColorTexId).count { it != 0 }
+        val vaos = if (vao != 0) 1 else 0
+        StudioDiagnostics.setGlHandles(vbos = vbos, ebos = ebos, textures = textures, vaos = vaos)
     }
 
     private fun captureFrameBitmap(): Bitmap {

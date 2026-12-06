@@ -1,20 +1,28 @@
 package com.example.ui.git
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoFixHigh
@@ -22,6 +30,7 @@ import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Commit
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.PlayArrow
@@ -57,6 +66,7 @@ import com.example.ui.theme.StudioError
 import com.example.ui.theme.StudioSuccess
 import com.example.ui.theme.StudioWarning
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun GitScreen(
     viewModel: GitViewModel = hiltViewModel()
@@ -263,9 +273,20 @@ fun GitScreen(
                             Surface(color = StudioError.copy(alpha = 0.16f), shape = RoundedCornerShape(8.dp), modifier = Modifier.fillMaxWidth()) {
                                 Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Text(logs.take(500), style = MaterialTheme.typography.labelSmall, color = StudioError)
-                                    Button(onClick = { viewModel.askAiToFixBuildFailure() }) {
-                                        Icon(Icons.Default.AutoFixHigh, null, modifier = Modifier.size(16.dp))
-                                        Text("Fix with AI")
+                                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Button(onClick = { viewModel.askAiToFixBuildFailure() }) {
+                                            Icon(Icons.Default.AutoFixHigh, null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.size(4.dp))
+                                            Text("Fix with AI")
+                                        }
+                                        OutlinedButton(onClick = {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            cm.setPrimaryClip(ClipData.newPlainText("Build Failure Logs", logs))
+                                        }) {
+                                            Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.size(4.dp))
+                                            Text("Copy details")
+                                        }
                                     }
                                 }
                             }
@@ -364,8 +385,11 @@ fun GitScreen(
             onDismissRequest = { showCreateRepo = false },
             title = { Text("Create GitHub Repository") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = rName, onValueChange = { rName = it }, label = { Text("Repo name") }, singleLine = true)
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()).imePadding(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(value = rName, onValueChange = { rName = it }, label = { Text("Repo name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = isPriv, onCheckedChange = { isPriv = it })
                         Text("Private repository")
@@ -387,7 +411,15 @@ fun GitScreen(
         AlertDialog(
             onDismissRequest = { showNewBranch = false },
             title = { Text("Create Branch") },
-            text = { OutlinedTextField(value = bName, onValueChange = { bName = it }, label = { Text("Branch name") }, singleLine = true) },
+            text = {
+                OutlinedTextField(
+                    value = bName,
+                    onValueChange = { bName = it },
+                    label = { Text("Branch name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().imePadding()
+                )
+            },
             confirmButton = { Button(onClick = { viewModel.createBranch(bName); showNewBranch = false }) { Text("Create") } },
             dismissButton = { TextButton(onClick = { showNewBranch = false }) { Text("Cancel") } }
         )

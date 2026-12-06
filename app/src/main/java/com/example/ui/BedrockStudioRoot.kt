@@ -60,16 +60,21 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
@@ -81,6 +86,7 @@ import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import com.example.core.diagnostics.StudioDiagnostics
 import com.example.core.model.ValidationTargetMode
 import com.example.core.security.CrashHandler
 import com.example.ui.ai.AiScreen
@@ -92,6 +98,8 @@ import com.example.ui.projects.ProjectsViewModel
 import com.example.ui.settings.SettingsScreen
 import com.example.ui.settings.SettingsViewModel
 import com.example.ui.theme.JetBrainsMonoFontFamily
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 
 @Serializable object ProjectsRoute
@@ -137,7 +145,22 @@ fun BedrockStudioRoot(
     var crashReport by remember { mutableStateOf(CrashHandler.readLastCrashReport(context)) }
     var onboardingStep by remember { mutableIntStateOf(0) }
 
+    SideEffect {
+        StudioDiagnostics.currentScreen = currentRoute
+        StudioDiagnostics.recordRecomposition(currentRoute)
+    }
+
+    DisposableEffect(Unit) {
+        StudioDiagnostics.registerUiResetHandler("root_overlays") {
+            showCommandPalette = false
+            showTargetSwitcher = false
+            crashReport = null
+        }
+        onDispose { }
+    }
+
     LaunchedEffect(currentRoute) {
+        StudioDiagnostics.currentScreen = currentRoute
         val dest = studioTabs.firstOrNull { it.routeKey == currentRoute }?.routeObj ?: return@LaunchedEffect
         navController.navigate(dest) {
             popUpTo(navController.graph.findStartDestination().id) {
@@ -148,7 +171,22 @@ fun BedrockStudioRoot(
         }
     }
 
-    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(currentRoute) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        val down = event.changes.firstOrNull { it.pressed && !it.previousPressed }
+                        if (down != null) {
+                            val latency = (android.os.SystemClock.uptimeMillis() - down.uptimeMillis).coerceAtLeast(0L)
+                            StudioDiagnostics.recordTouch(currentRoute, "pointer_down", latency)
+                        }
+                    }
+                }
+            }
+    ) {
         val useRail = maxWidth >= 680.dp
         val isTabletWide = maxWidth >= 960.dp
 
@@ -358,11 +396,6 @@ fun BedrockStudioRoot(
     if (showCommandPalette) {
         var cmdQuery by remember { mutableStateOf("") }
         val activeProj = projectsState.activeProject
-        val fileCommands = projectsState.files.filter { !it.isDirectory }.map {
-            Triple("Open ${it.relativePath}", "File") {
-                if (activeProj != null) sharedState.openFileInEditor(activeProj.id, it.relativePath)
-            }
-        }
         val tabCommands = studioTabs.map { tab ->
             Triple("Go to ${tab.label}", "Tab") { sharedState.navigateToTab(tab.routeKey) }
         }
@@ -397,12 +430,33 @@ fun BedrockStudioRoot(
                 sharedState.triggerTaskRunner()
             }
         )
-        val allCommands = (studioFeatureCommands + aiCommands + tabCommands + fileCommands)
-            .map { cmd -> cmd to fuzzyMatchScore(cmdQuery, cmd.first) }
-            .filter { (_, score) -> cmdQuery.isBlank() || score > 0 }
-            .sortedByDescending { it.second }
-            .map { it.first }
-            .take(35)
+        val staticCommands = remember(keybindings, activeProj?.id, activeProj?.name) {
+            studioFeatureCommands + aiCommands + tabCommands
+        }
+        val allCommands by produceState(
+            initialValue = emptyList<Triple<String, String, () -> Unit>>(),
+            cmdQuery,
+            staticCommands,
+            projectsState.files,
+            activeProj?.id
+        ) {
+            val fileList = projectsState.files
+            value = withContext(Dispatchers.Default) {
+                val fileCmds = fileList.asSequence()
+                    .filter { !it.isDirectory }
+                    .map {
+                        Triple("Open ${it.relativePath}", "File") {
+                            if (activeProj != null) sharedState.openFileInEditor(activeProj.id, it.relativePath)
+                        }
+                    }.toList()
+                (staticCommands + fileCmds)
+                    .map { cmd -> cmd to fuzzyMatchScore(cmdQuery, cmd.first) }
+                    .filter { (_, score) -> cmdQuery.isBlank() || score > 0 }
+                    .sortedByDescending { it.second }
+                    .map { it.first }
+                    .take(35)
+            }
+        }
 
         AlertDialog(
             onDismissRequest = { showCommandPalette = false },

@@ -82,7 +82,9 @@ data class AddonProject(
     val detectedVersionLabel: String? = null,
     val validationModeOverride: ValidationTargetMode? = null,
     val pinnedVersionOverride: String? = null,
-    val ignoredRuleCodes: Set<String> = emptySet()
+    val ignoredRuleCodes: Set<String> = emptySet(),
+    val bundleId: String? = null,
+    val bundleName: String? = null
 )
 
 @Serializable
@@ -104,7 +106,9 @@ data class TrashEntry(
     val linkedRepoOwner: String? = null,
     val linkedRepoName: String? = null,
     val linkedBranch: String? = null,
-    val lastSyncedSha: String? = null
+    val lastSyncedSha: String? = null,
+    val bundleId: String? = null,
+    val bundleName: String? = null
 )
 
 data class FileNode(
@@ -418,6 +422,12 @@ data class ModelGeometry(
     val bones: List<ModelBone> = emptyList()
 )
 
+enum class AnimationLoopMode(val label: String) {
+    NONE("Once"),
+    LOOP("Loop"),
+    HOLD_ON_LAST_FRAME("Hold Last")
+}
+
 data class MolangKeyframe(
     val timeSec: Float,
     val xExpr: String? = null,
@@ -426,7 +436,14 @@ data class MolangKeyframe(
     val constX: Float = 0f,
     val constY: Float = 0f,
     val constZ: Float = 0f,
-    val lerpMode: String = "linear"
+    val lerpMode: String = "linear",
+    val hasPre: Boolean = false,
+    val preXExpr: String? = null,
+    val preYExpr: String? = null,
+    val preZExpr: String? = null,
+    val preConstX: Float = constX,
+    val preConstY: Float = constY,
+    val preConstZ: Float = constZ
 )
 
 data class BoneAnimationChannel(
@@ -442,8 +459,21 @@ data class ModelAnimation(
     val name: String,
     val loop: Boolean,
     val lengthSeconds: Float,
-    val bones: Map<String, BoneAnimationChannel>
-)
+    val bones: Map<String, BoneAnimationChannel>,
+    val sourceFile: String = "",
+    val loopMode: AnimationLoopMode = if (loop) AnimationLoopMode.LOOP else AnimationLoopMode.NONE,
+    val overridePreviousAnimation: Boolean = false,
+    val blendWeightExpr: String? = null,
+    val animTimeUpdateExpr: String? = null,
+    val warnings: List<String> = emptyList()
+) {
+    private val lowerBones: Map<String, BoneAnimationChannel> by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        bones.entries.associate { it.key.lowercase() to it.value }
+    }
+
+    fun findBoneChannel(boneName: String): BoneAnimationChannel? =
+        bones[boneName] ?: lowerBones[boneName.lowercase()]
+}
 
 data class StudioSettings(
     val editorTheme: EditorTheme = EditorTheme.DARK,

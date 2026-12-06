@@ -3,6 +3,7 @@ package com.example.ui.ai
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.datastore.SettingsDataStore
+import com.example.core.diagnostics.StudioDiagnostics
 import com.example.core.model.AddonProject
 import com.example.core.model.AiDiagnosticsState
 import com.example.core.model.AiMessage
@@ -82,12 +83,39 @@ class AiViewModel @Inject constructor(
     val diagnosticsFlow: StateFlow<AiDiagnosticsState?> = orchestrator.diagnosticsFlow
 
     private var streamJob: Job? = null
+    private var fetchModelsJob: Job? = null
+    private var testConnJob: Job? = null
     private var snapshotTakenInSession = false
     private val pendingToolQueue = ArrayDeque<PendingToolAction>()
     private var activeLoopHistory: MutableList<AiMessage> = mutableListOf()
     private var activeLoopHop = 0
 
     init {
+        StudioDiagnostics.uiResetHandlers["ai"] = {
+            streamJob?.cancel()
+            fetchModelsJob?.cancel()
+            testConnJob?.cancel()
+            pendingToolQueue.clear()
+            _uiState.update {
+                it.copy(
+                    isStreaming = false,
+                    streamingText = "",
+                    isFetchingModels = false,
+                    pendingAction = null,
+                    pendingActionQueueCount = 0,
+                    showApiKeyGate = false,
+                    testConnectionStatus = null,
+                    fetchModelsError = null
+                )
+            }
+        }
+        StudioDiagnostics.workerRestartHandlers["ai"] = { cancelStreaming() }
+        StudioDiagnostics.cacheTrimHandlers["ai"] = {
+            if (activeLoopHistory.size > 20) {
+                activeLoopHistory = activeLoopHistory.takeLast(20).toMutableList()
+            }
+            _uiState.update { it.copy(fetchedModels = emptyList(), testConnectionStatus = null) }
+        }
         viewModelScope.launch {
             orchestrator.ensureDefaultProfiles()
             combine(
@@ -208,33 +236,46 @@ class AiViewModel @Inject constructor(
     }
 
     fun testConnection(profile: AiProviderProfile, apiKey: String) {
-        viewModelScope.launch {
-            secretStore.saveAiKey(profile.id, apiKey)
-            _uiState.update { it.copy(testConnectionStatus = "Testing connection...") }
-            val res = orchestrator.testProfileConnection(profile)
-            _uiState.update {
-                it.copy(
-                    testConnectionStatus = res.fold(
-                        onSuccess = { msg -> msg },
-                        onFailure = { err -> "Failed: ${err.message}" }
+        testConnJob?.cancel()
+        testConnJob = viewModelScope.launch {
+            StudioDiagnostics.trackJob("ai_test_connection")
+            try {
+                secretStore.saveAiKey(profile.id, apiKey)
+                _uiState.update { it.copy(testConnectionStatus = "Testing connection...") }
+                val res = orchestrator.testProfileConnection(profile)
+                _uiState.update {
+                    it.copy(
+                        testConnectionStatus = res.fold(
+                            onSuccess = { msg -> msg },
+                            onFailure = { err -> "Failed: ${err.message}" }
+                        )
                     )
-                )
+                }
+            } finally {
+                StudioDiagnostics.finishJob("ai_test_connection")
             }
         }
     }
 
     fun fetchModels(profile: AiProviderProfile, apiKey: String) {
-        viewModelScope.launch {
+        fetchModelsJob?.cancel()
+        fetchModelsJob = viewModelScope.launch {
+            StudioDiagnostics.trackJob("ai_fetch_models")
             _uiState.update { it.copy(isFetchingModels = true, fetchModelsError = null) }
-            val res = orchestrator.fetchModelsForProfile(profile, apiKey)
-            res.fold(
-                onSuccess = { list ->
-                    _uiState.update { it.copy(isFetchingModels = false, fetchedModels = list) }
-                },
-                onFailure = { err ->
-                    _uiState.update { it.copy(isFetchingModels = false, fetchModelsError = err.message) }
-                }
-            )
+            try {
+                val res = orchestrator.fetchModelsForProfile(profile, apiKey)
+                res.fold(
+                    onSuccess = { list ->
+                        _uiState.update { it.copy(isFetchingModels = false, fetchedModels = list) }
+                    },
+                    onFailure = { err ->
+                        _uiState.update { it.copy(isFetchingModels = false, fetchModelsError = err.message) }
+                    }
+                )
+            } finally {
+                _uiState.update { it.copy(isFetchingModels = false) }
+                StudioDiagnostics.finishJob("ai_fetch_models")
+            }
         }
     }
 
@@ -279,8 +320,10 @@ class AiViewModel @Inject constructor(
         activeLoopHop++
         streamJob?.cancel()
         streamJob = viewModelScope.launch {
+            StudioDiagnostics.trackJob("ai_agent_stream")
             _uiState.update { it.copy(isStreaming = true, streamingText = "") }
-            val result = executeSingleModelTurn(profile, proj, projectId)
+            try {
+                val result = executeSingleModelTurn(profile, proj, projectId)
 
             // Fallback model retry if primary failed completely without producing output
             val usedFallback = result.hadError && result.text.isBlank() && result.toolCalls.isEmpty()
@@ -312,6 +355,9 @@ class AiViewModel @Inject constructor(
             )
             orchestrator.saveMessage(assistantMsg)
             activeLoopHistory += assistantMsg
+            if (activeLoopHistory.size > 40) {
+                activeLoopHistory = activeLoopHistory.takeLast(40).toMutableList()
+            }
             _uiState.update { it.copy(isStreaming = false, streamingText = "") }
 
             if (proj != null && finalResult.toolCalls.isNotEmpty()) {
@@ -347,6 +393,10 @@ class AiViewModel @Inject constructor(
                     // Automatically feed tool outputs back to the model!
                     runAgentLoop(profile, proj, projectId)
                 }
+            }
+            } finally {
+                _uiState.update { it.copy(isStreaming = false, streamingText = "") }
+                StudioDiagnostics.finishJob("ai_agent_stream")
             }
         }
     }
@@ -519,6 +569,16 @@ class AiViewModel @Inject constructor(
 
     fun clearStatus() = _uiState.update {
         it.copy(statusMessage = null, testConnectionStatus = null, fetchModelsError = null)
+    }
+
+    override fun onCleared() {
+        streamJob?.cancel()
+        fetchModelsJob?.cancel()
+        testConnJob?.cancel()
+        StudioDiagnostics.uiResetHandlers.remove("ai")
+        StudioDiagnostics.workerRestartHandlers.remove("ai")
+        StudioDiagnostics.cacheTrimHandlers.remove("ai")
+        super.onCleared()
     }
 
     companion object {

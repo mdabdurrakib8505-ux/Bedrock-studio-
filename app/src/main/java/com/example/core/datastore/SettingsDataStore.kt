@@ -48,6 +48,14 @@ data class ProjectValidationOverride(
     val ignoredRuleCodes: Set<String> = emptySet()
 )
 
+@Serializable
+data class SavedModelViewerState(
+    val selectedModelPath: String? = null,
+    val animationByModel: Map<String, Pair<String, String>> = emptyMap(), // modelPath -> (animFile, animName)
+    val textureByModel: Map<String, String> = emptyMap(),
+    val controllerStates: Map<String, String> = emptyMap()
+)
+
 @Singleton
 class SettingsDataStore @Inject constructor(
     @ApplicationContext private val context: Context,
@@ -90,6 +98,7 @@ class SettingsDataStore @Inject constructor(
         val RULE_SEVERITY_OVERRIDES_JSON = stringPreferencesKey("rule_severity_overrides_json")
         val IGNORED_RULES_EVERYWHERE_JSON = stringPreferencesKey("ignored_rules_everywhere_json")
         val PROJECT_VALIDATION_OVERRIDES_JSON = stringPreferencesKey("project_validation_overrides_json")
+        val MODEL_VIEWER_STATES_JSON = stringPreferencesKey("model_viewer_states_json")
     }
 
     val settingsFlow: Flow<StudioSettings> = context.studioDataStore.data.map { prefs ->
@@ -153,6 +162,13 @@ class SettingsDataStore @Inject constructor(
         context.studioDataStore.data.map { prefs ->
             prefs[Keys.PROJECT_VALIDATION_OVERRIDES_JSON]?.let {
                 runCatching { json.decodeFromString<Map<String, ProjectValidationOverride>>(it) }.getOrNull()
+            } ?: emptyMap()
+        }
+
+    val modelViewerStatesFlow: Flow<Map<String, SavedModelViewerState>> =
+        context.studioDataStore.data.map { prefs ->
+            prefs[Keys.MODEL_VIEWER_STATES_JSON]?.let {
+                runCatching { json.decodeFromString<Map<String, SavedModelViewerState>>(it) }.getOrNull()
             } ?: emptyMap()
         }
 
@@ -326,6 +342,24 @@ class SettingsDataStore @Inject constructor(
                 runCatching { json.decodeFromString<Map<String, ProjectValidationOverride>>(it) }.getOrNull()
             } ?: emptyMap()
             prefs[Keys.PROJECT_VALIDATION_OVERRIDES_JSON] = json.encodeToString(overrides - projectId)
+
+            val mv = prefs[Keys.MODEL_VIEWER_STATES_JSON]?.let {
+                runCatching { json.decodeFromString<Map<String, SavedModelViewerState>>(it) }.getOrNull()
+            } ?: emptyMap()
+            prefs[Keys.MODEL_VIEWER_STATES_JSON] = json.encodeToString(mv - projectId)
+        }
+    }
+
+    suspend fun updateModelViewerState(
+        projectId: String,
+        updater: (SavedModelViewerState) -> SavedModelViewerState
+    ) {
+        context.studioDataStore.edit { prefs ->
+            val current = prefs[Keys.MODEL_VIEWER_STATES_JSON]?.let {
+                runCatching { json.decodeFromString<Map<String, SavedModelViewerState>>(it) }.getOrNull()
+            } ?: emptyMap()
+            val prev = current[projectId] ?: SavedModelViewerState()
+            prefs[Keys.MODEL_VIEWER_STATES_JSON] = json.encodeToString(current + (projectId to updater(prev)))
         }
     }
 

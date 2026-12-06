@@ -84,11 +84,11 @@ class BedrockModelParser @Inject constructor(
         prettyJson.encodeToString(JsonObject.serializer(), JsonObject(root)) + "\n"
     }
 
-    fun parseAnimations(rawJson: String): List<ModelAnimation> =
-        StreamingModelLoader.parseAnimationsString(rawJson)
+    fun parseAnimations(rawJson: String, sourceFile: String = ""): List<ModelAnimation> =
+        StreamingModelLoader.parseAnimationsString(rawJson, sourceFile)
 
-    fun parseAnimationsFile(file: File): List<ModelAnimation> =
-        StreamingModelLoader.parseAnimationsFile(file)
+    fun parseAnimationsFile(file: File, sourceFile: String = ""): List<ModelAnimation> =
+        StreamingModelLoader.parseAnimationsFile(file, sourceFile)
 
     private fun StreamingModelResult.toModelParseResult() = ModelParseResult(
         geometry = geometry,

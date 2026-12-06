@@ -581,29 +581,46 @@ object MolangEvaluator {
             for (i in 0 until molangFrames.lastIndex) {
                 val a = molangFrames[i]
                 val b = molangFrames[i + 1]
-                if (timeSec in a.timeSec..b.timeSec) {
-                    val span = (b.timeSec - a.timeSec).coerceAtLeast(0.0001f)
-                    val t = (timeSec - a.timeSec) / span
+                if (timeSec >= a.timeSec && timeSec < b.timeSec) {
                     val vA = FloatArray(3)
-                    val vB = FloatArray(3)
                     evalKeyframe(a, ctx, vA)
-                    evalKeyframe(b, ctx, vB)
-                    if (a.lerpMode.equals("catmullrom", true) && molangFrames.size >= 3) {
-                        val prev = molangFrames[(i - 1).coerceAtLeast(0)]
-                        val next = molangFrames[(i + 2).coerceAtMost(molangFrames.lastIndex)]
-                        val vP = FloatArray(3); evalKeyframe(prev, ctx, vP)
-                        val vN = FloatArray(3); evalKeyframe(next, ctx, vN)
-                        for (k in 0..2) {
-                            out3[k] = catmullRom(vP[k], vA[k], vB[k], vN[k], t)
+                    if (a.lerpMode.equals("step", ignoreCase = true) ||
+                        b.lerpMode.equals("step", ignoreCase = true)
+                    ) {
+                        out3[0] = vA[0]; out3[1] = vA[1]; out3[2] = vA[2]
+                        return true
+                    }
+                    val span = (b.timeSec - a.timeSec).coerceAtLeast(0.0001f)
+                    val t = ((timeSec - a.timeSec) / span).coerceIn(0f, 1f)
+                    val vB = FloatArray(3)
+                    if (b.hasPre) evalKeyframePre(b, ctx, vB) else evalKeyframe(b, ctx, vB)
+                    when {
+                        a.lerpMode.equals("catmullrom", true) && molangFrames.size >= 3 -> {
+                            val prev = molangFrames[(i - 1).coerceAtLeast(0)]
+                            val next = molangFrames[(i + 2).coerceAtMost(molangFrames.lastIndex)]
+                            val vP = FloatArray(3); evalKeyframe(prev, ctx, vP)
+                            val vN = FloatArray(3); evalKeyframe(next, ctx, vN)
+                            for (k in 0..2) {
+                                out3[k] = catmullRom(vP[k], vA[k], vB[k], vN[k], t)
+                            }
                         }
-                    } else {
-                        for (k in 0..2) {
-                            out3[k] = vA[k] + (vB[k] - vA[k]) * t
+                        a.lerpMode.equals("bezier", true) -> {
+                            val hermiteT = t * t * (3f - 2f * t)
+                            for (k in 0..2) {
+                                out3[k] = vA[k] + (vB[k] - vA[k]) * hermiteT
+                            }
+                        }
+                        else -> {
+                            for (k in 0..2) {
+                                out3[k] = vA[k] + (vB[k] - vA[k]) * t
+                            }
                         }
                     }
                     return true
                 }
             }
+            evalKeyframe(molangFrames.last(), ctx, out3)
+            return true
         }
 
         val map = when (kind) {
@@ -645,6 +662,12 @@ object MolangEvaluator {
         out3[0] = kf.xExpr?.let { evaluate(it, ctx) } ?: kf.constX
         out3[1] = kf.yExpr?.let { evaluate(it, ctx) } ?: kf.constY
         out3[2] = kf.zExpr?.let { evaluate(it, ctx) } ?: kf.constZ
+    }
+
+    private fun evalKeyframePre(kf: MolangKeyframe, ctx: MolangContext, out3: FloatArray) {
+        out3[0] = kf.preXExpr?.let { evaluate(it, ctx) } ?: kf.preConstX
+        out3[1] = kf.preYExpr?.let { evaluate(it, ctx) } ?: kf.preConstY
+        out3[2] = kf.preZExpr?.let { evaluate(it, ctx) } ?: kf.preConstZ
     }
 
     private fun catmullRom(p0: Float, p1: Float, p2: Float, p3: Float, t: Float): Float {

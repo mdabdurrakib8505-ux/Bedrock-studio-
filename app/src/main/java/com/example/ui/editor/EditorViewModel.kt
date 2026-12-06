@@ -8,6 +8,7 @@ import com.example.core.database.EditorBookmarkEntity
 import com.example.core.datastore.SavedEditorSession
 import com.example.core.datastore.SavedEditorTabState
 import com.example.core.datastore.SettingsDataStore
+import com.example.core.diagnostics.StudioDiagnostics
 import com.example.core.model.AddonProject
 import com.example.core.model.AiDiagnosticsState
 import com.example.core.model.AiMessage
@@ -112,6 +113,10 @@ class EditorViewModel @Inject constructor(
 
     private var fileLoadJob: Job? = null
     private var autoSaveJob: Job? = null
+    private var intelJob: Job? = null
+    private var todoJob: Job? = null
+    private var problemsJob: Job? = null
+    private var projectSearchJob: Job? = null
     private var cursorIntelJob: Job? = null
     private var largeSearchJob: Job? = null
     private var ghostJob: Job? = null
@@ -119,6 +124,40 @@ class EditorViewModel @Inject constructor(
     private var pendingAiAction: PendingEditorAiAction? = null
 
     init {
+        StudioDiagnostics.uiResetHandlers["editor"] = {
+            fileLoadJob?.cancel()
+            largeSearchJob?.cancel()
+            aiJob?.cancel()
+            ghostJob?.cancel()
+            intelJob?.cancel()
+            _uiState.update {
+                it.copy(
+                    loadingFilePath = null,
+                    loadingProgress = 0f,
+                    isSearchingLargeFile = false,
+                    isAiBusy = false,
+                    isFetchingModels = false,
+                    showAiSheet = false,
+                    showTaskRunner = false,
+                    compareDiff = null,
+                    pendingEditorDiff = null,
+                    ghostSuggestion = null,
+                    aiErrorMessage = null
+                )
+            }
+        }
+        StudioDiagnostics.workerRestartHandlers["editor"] = { refreshFileIntelligence() }
+        StudioDiagnostics.cacheTrimHandlers["editor"] = { level ->
+            if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+                val activePath = _uiState.value.activeTab?.relativePath
+                _uiState.value.tabs.forEach { t ->
+                    if (t.relativePath != activePath && !t.isDirty) {
+                        tabPool.remove(t.relativePath)
+                    }
+                }
+                _uiState.update { it.copy(fetchedModels = emptyList(), projectSearchResults = emptyList(), largeSearchMatches = emptyList()) }
+            }
+        }
         viewModelScope.launch {
             orchestrator.ensureDefaultProfiles()
             combine(
@@ -314,32 +353,34 @@ class EditorViewModel @Inject constructor(
     ) {
         val file = runCatching { workspaceManager.resolveSafe(proj, relativePath) }.getOrNull() ?: return
         if (!file.exists() || !file.isFile) return
+        StudioDiagnostics.trackJob("editor_open_file")
         _uiState.update { it.copy(loadingFilePath = relativePath, loadingProgress = 0.03f) }
-        val settings = settingsFlow.value
-        val charset = if (settings.defaultEncoding == "UTF-16") StandardCharsets.UTF_16 else StandardCharsets.UTF_8
+        try {
+            val settings = settingsFlow.value
+            val charset = if (settings.defaultEncoding == "UTF-16") StandardCharsets.UTF_16 else StandardCharsets.UTF_8
 
-        val recoveryFile = recoveryFileFor(relativePath)
-        val sourceFile = if (recoveryFile.exists()) recoveryFile else file
+            val recoveryFile = recoveryFileFor(relativePath)
+            val sourceFile = if (recoveryFile.exists()) recoveryFile else file
 
-        val session = runCatching {
-            SoraFileStreamer.openStreamed(
-                file = sourceFile,
-                relativePath = relativePath,
-                charset = charset,
-                largeFileThresholdBytes = settings.largeFileThresholdBytes,
-                onProgress = { pct -> _uiState.update { it.copy(loadingProgress = pct) } }
-            )
-        }.getOrElse { err ->
-            if (err is kotlinx.coroutines.CancellationException) throw err
-            _uiState.update {
-                it.copy(
-                    loadingFilePath = null,
-                    loadingProgress = 0f,
-                    statusMessage = "Failed to open $relativePath: ${err.message}"
+            val session = runCatching {
+                SoraFileStreamer.openStreamed(
+                    file = sourceFile,
+                    relativePath = relativePath,
+                    charset = charset,
+                    largeFileThresholdBytes = settings.largeFileThresholdBytes,
+                    onProgress = { pct -> _uiState.update { it.copy(loadingProgress = pct) } }
                 )
+            }.getOrElse { err ->
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                _uiState.update {
+                    it.copy(
+                        loadingFilePath = null,
+                        loadingProgress = 0f,
+                        statusMessage = "Failed to open $relativePath: ${err.message}"
+                    )
+                }
+                return
             }
-            return
-        }
 
         val finalSession = if (recoveryFile.exists()) {
             // Re-point session back to the real workspace file and mark dirty so user can save recovered edits
@@ -400,6 +441,10 @@ class EditorViewModel @Inject constructor(
         sharedState.updateActiveEditorPath(relativePath)
         persistSession()
         refreshFileIntelligence()
+        } finally {
+            _uiState.update { it.copy(loadingFilePath = null) }
+            StudioDiagnostics.finishJob("editor_open_file")
+        }
     }
 
     fun cancelFileLoad() {
@@ -786,18 +831,30 @@ class EditorViewModel @Inject constructor(
 
     fun scanTodos() {
         val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch(Dispatchers.IO) {
-            val found = EditorOperations.scanTodosInProject(proj)
-            _uiState.update { it.copy(todos = found) }
+        todoJob?.cancel()
+        todoJob = viewModelScope.launch(Dispatchers.IO) {
+            StudioDiagnostics.trackJob("editor_scan_todos")
+            try {
+                val found = EditorOperations.scanTodosInProject(proj)
+                _uiState.update { it.copy(todos = found) }
+            } finally {
+                StudioDiagnostics.finishJob("editor_scan_todos")
+            }
         }
     }
 
     fun scanAllProjectProblems() {
         val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch(Dispatchers.IO) {
-            val st = settingsFlow.value
-            val all = validator.validateProject(proj, st) + EditorOperations.detectProjectHygieneIssues(proj)
-            _uiState.update { it.copy(projectProblems = all) }
+        problemsJob?.cancel()
+        problemsJob = viewModelScope.launch(Dispatchers.IO) {
+            StudioDiagnostics.trackJob("editor_scan_problems")
+            try {
+                val st = settingsFlow.value
+                val all = validator.validateProject(proj, st) + EditorOperations.detectProjectHygieneIssues(proj)
+                _uiState.update { it.copy(projectProblems = all) }
+            } finally {
+                StudioDiagnostics.finishJob("editor_scan_problems")
+            }
         }
     }
 
@@ -807,32 +864,37 @@ class EditorViewModel @Inject constructor(
         val session = tabPool.get(tab.relativePath) ?: return
         largeSearchJob?.cancel()
         largeSearchJob = viewModelScope.launch(Dispatchers.IO) {
+            StudioDiagnostics.trackJob("editor_large_search")
             _uiState.update { it.copy(isSearchingLargeFile = true, largeSearchMatches = emptyList()) }
-            val largeDoc = session.largeDocument
-            if (largeDoc != null) {
-                val acc = mutableListOf<SearchMatch>()
-                largeDoc.searchCancellable(query, useRegex).collect { batch ->
-                    acc += batch
-                    _uiState.update { it.copy(largeSearchMatches = acc.toList()) }
-                }
-            } else {
-                val acc = mutableListOf<SearchMatch>()
-                val rx = if (useRegex) runCatching { Regex(query) }.getOrNull() else null
-                val content = session.content
-                for (i in 0 until content.lineCount) {
-                    val line = content.getLineString(i)
-                    val range = if (rx != null) rx.find(line)?.range else {
-                        val p = line.indexOf(query, ignoreCase = true)
-                        if (p >= 0) p until (p + query.length) else null
+            try {
+                val largeDoc = session.largeDocument
+                if (largeDoc != null) {
+                    val acc = mutableListOf<SearchMatch>()
+                    largeDoc.searchCancellable(query, useRegex).collect { batch ->
+                        acc += batch
+                        _uiState.update { it.copy(largeSearchMatches = acc.toList()) }
                     }
-                    if (range != null) {
-                        acc += SearchMatch(tab.relativePath, i + 1, line.trim().take(120), range)
-                        if (acc.size >= 300) break
+                } else {
+                    val acc = mutableListOf<SearchMatch>()
+                    val rx = if (useRegex) runCatching { Regex(query) }.getOrNull() else null
+                    val content = session.content
+                    for (i in 0 until content.lineCount) {
+                        val line = content.getLineString(i)
+                        val range = if (rx != null) rx.find(line)?.range else {
+                            val p = line.indexOf(query, ignoreCase = true)
+                            if (p >= 0) p until (p + query.length) else null
+                        }
+                        if (range != null) {
+                            acc += SearchMatch(tab.relativePath, i + 1, line.trim().take(120), range)
+                            if (acc.size >= 300) break
+                        }
                     }
+                    _uiState.update { it.copy(largeSearchMatches = acc) }
                 }
-                _uiState.update { it.copy(largeSearchMatches = acc) }
+            } finally {
+                _uiState.update { it.copy(isSearchingLargeFile = false) }
+                StudioDiagnostics.finishJob("editor_large_search")
             }
-            _uiState.update { it.copy(isSearchingLargeFile = false) }
         }
     }
 
@@ -843,7 +905,8 @@ class EditorViewModel @Inject constructor(
 
     fun searchAcrossProject(query: String, useRegex: Boolean) {
         val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch(Dispatchers.IO) {
+        projectSearchJob?.cancel()
+        projectSearchJob = viewModelScope.launch(Dispatchers.IO) {
             _uiState.update { it.copy(projectSearchResults = codeIntelligence.searchInProject(proj, query, useRegex)) }
         }
     }
@@ -983,46 +1046,52 @@ class EditorViewModel @Inject constructor(
 
         aiJob?.cancel()
         aiJob = viewModelScope.launch {
+            StudioDiagnostics.trackJob("editor_ai")
             _uiState.update { it.copy(isAiBusy = true, aiErrorMessage = null) }
-            val userMsg = AiMessage(UUID.randomUUID().toString(), chatScope, "user", fullPrompt)
-            orchestrator.saveMessage(userMsg)
-            val sys = orchestrator.buildSystemContext(
-                project = if (scope == EditorAiScope.PROJECT) proj else null,
-                mode = if (wantsCodeRewrite) AiMode.EDIT else AiMode.CHAT,
-                activeFilePath = tab?.relativePath,
-                activeFileContent = fileSnapshot,
-                issues = _uiState.value.issues,
-                baseSystemPrompt = profile.systemPrompt
-            )
-            val replyBuf = StringBuilder()
-            var streamErr: String? = null
-            var tokens = 0; var cost = 0.0
-            orchestrator.streamPrompt(profile, _uiState.value.fileAiMessages + userMsg, sys, AiMode.CHAT).collect { ev ->
-                when (ev) {
-                    is LlmEvent.Token -> replyBuf.append(ev.text)
-                    is LlmEvent.Usage -> { tokens = ev.totalTokens; cost = ev.estimatedCostUsd }
-                    is LlmEvent.Error -> streamErr = ev.message
-                    else -> Unit
+            try {
+                val userMsg = AiMessage(UUID.randomUUID().toString(), chatScope, "user", fullPrompt)
+                orchestrator.saveMessage(userMsg)
+                val sys = orchestrator.buildSystemContext(
+                    project = if (scope == EditorAiScope.PROJECT) proj else null,
+                    mode = if (wantsCodeRewrite) AiMode.EDIT else AiMode.CHAT,
+                    activeFilePath = tab?.relativePath,
+                    activeFileContent = fileSnapshot,
+                    issues = _uiState.value.issues,
+                    baseSystemPrompt = profile.systemPrompt
+                )
+                val replyBuf = StringBuilder()
+                var streamErr: String? = null
+                var tokens = 0; var cost = 0.0
+                orchestrator.streamPrompt(profile, _uiState.value.fileAiMessages + userMsg, sys, AiMode.CHAT).collect { ev ->
+                    when (ev) {
+                        is LlmEvent.Token -> replyBuf.append(ev.text)
+                        is LlmEvent.Usage -> { tokens = ev.totalTokens; cost = ev.estimatedCostUsd }
+                        is LlmEvent.Error -> streamErr = ev.message
+                        else -> Unit
+                    }
                 }
-            }
-            if (streamErr != null) {
-                _uiState.update { it.copy(isAiBusy = false, aiErrorMessage = streamErr) }
-                return@launch
-            }
-            val reply = replyBuf.toString().ifBlank { "No response received." }
-            orchestrator.saveMessage(
-                AiMessage(UUID.randomUUID().toString(), chatScope, "assistant", reply, profile.name, tokens, cost)
-            )
-            val currentFileText = readActiveFullTextIfSafe()
-            if (wantsCodeRewrite && tab != null && !tab.effectiveLargeFileMode && currentFileText != null) {
-                val candidate = EditorDiffHelper.extractCodeBlockOrRaw(reply)
-                if (candidate.isNotBlank() && candidate != currentFileText) {
-                    val diff = EditorDiffHelper.buildPendingDiff(tab.relativePath, prompt.take(48), currentFileText, candidate)
-                    _uiState.update { it.copy(isAiBusy = false, pendingEditorDiff = diff) }
+                if (streamErr != null) {
+                    _uiState.update { it.copy(isAiBusy = false, aiErrorMessage = streamErr) }
                     return@launch
                 }
+                val reply = replyBuf.toString().ifBlank { "No response received." }
+                orchestrator.saveMessage(
+                    AiMessage(UUID.randomUUID().toString(), chatScope, "assistant", reply, profile.name, tokens, cost)
+                )
+                val currentFileText = readActiveFullTextIfSafe()
+                if (wantsCodeRewrite && tab != null && !tab.effectiveLargeFileMode && currentFileText != null) {
+                    val candidate = EditorDiffHelper.extractCodeBlockOrRaw(reply)
+                    if (candidate.isNotBlank() && candidate != currentFileText) {
+                        val diff = EditorDiffHelper.buildPendingDiff(tab.relativePath, prompt.take(48), currentFileText, candidate)
+                        _uiState.update { it.copy(isAiBusy = false, pendingEditorDiff = diff) }
+                        return@launch
+                    }
+                }
+                _uiState.update { it.copy(isAiBusy = false) }
+            } finally {
+                _uiState.update { it.copy(isAiBusy = false) }
+                StudioDiagnostics.finishJob("editor_ai")
             }
-            _uiState.update { it.copy(isAiBusy = false) }
         }
     }
 
@@ -1165,12 +1234,13 @@ class EditorViewModel @Inject constructor(
     private fun refreshFileIntelligence() {
         val proj = _uiState.value.activeProject ?: return
         val tab = _uiState.value.activeTab ?: return
+        intelJob?.cancel()
         if (tab.effectiveLargeFileMode) {
             _uiState.update { it.copy(issues = emptyList(), diagnosticsCount = 0, outlineItems = emptyList()) }
             return
         }
         val content = readActiveFullTextIfSafe() ?: return
-        viewModelScope.launch(Dispatchers.Default) {
+        intelJob = viewModelScope.launch(Dispatchers.Default) {
             val st = settingsFlow.value
             val issues = validator.validateSingleFile(proj, tab.relativePath, content, st)
             val outline = EditorOperations.extractOutline(content, tab.fileType)
@@ -1203,6 +1273,19 @@ class EditorViewModel @Inject constructor(
     }
 
     override fun onCleared() {
+        fileLoadJob?.cancel()
+        autoSaveJob?.cancel()
+        intelJob?.cancel()
+        todoJob?.cancel()
+        problemsJob?.cancel()
+        projectSearchJob?.cancel()
+        cursorIntelJob?.cancel()
+        largeSearchJob?.cancel()
+        ghostJob?.cancel()
+        aiJob?.cancel()
+        StudioDiagnostics.uiResetHandlers.remove("editor")
+        StudioDiagnostics.workerRestartHandlers.remove("editor")
+        StudioDiagnostics.cacheTrimHandlers.remove("editor")
         closeAllSessions()
         super.onCleared()
     }

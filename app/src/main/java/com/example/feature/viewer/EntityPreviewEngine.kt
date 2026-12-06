@@ -596,9 +596,14 @@ class EntityPreviewEngine @Inject constructor(
 
     private fun indexAnimations(project: AddonProject, allPaths: List<String>): Map<String, Pair<String, ModelAnimation>> {
         val out = LinkedHashMap<String, Pair<String, ModelAnimation>>()
-        allPaths.filter { it.endsWith(".animation.json", true) || it.contains("/animations/", true) }.forEach { rel ->
+        val bpPrefix = "${project.bpDirName.trimEnd('/')}/"
+        allPaths.filter { rel ->
+            !rel.startsWith(bpPrefix, ignoreCase = true) &&
+                (rel.endsWith(".animation.json", true) || rel.contains("/animations/", true)) &&
+                rel.endsWith(".json", true)
+        }.forEach { rel ->
             val file = workspaceManager.resolveSafe(project, rel)
-            val parsed = modelParser.parseAnimationsFile(file)
+            val parsed = modelParser.parseAnimationsFile(file, sourceFile = rel)
             parsed.forEach { anim -> out[anim.name] = rel to anim }
         }
         return out

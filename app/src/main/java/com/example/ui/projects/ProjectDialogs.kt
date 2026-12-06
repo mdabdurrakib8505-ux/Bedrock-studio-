@@ -15,6 +15,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -211,6 +213,8 @@ fun ImportReportDialog(
         Surface(
             modifier = Modifier
                 .fillMaxSize()
+                .navigationBarsPadding()
+                .imePadding()
                 .padding(14.dp)
                 .testTag("import_report_dialog"),
             shape = RoundedCornerShape(18.dp),
@@ -726,9 +730,10 @@ fun ValidationAndConverterDialog(
     onJumpToFile: (String, Int) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(
-            modifier = Modifier.fillMaxSize().padding(14.dp),
+            modifier = Modifier.fillMaxSize().navigationBarsPadding().imePadding().padding(14.dp),
             shape = RoundedCornerShape(18.dp),
             color = MaterialTheme.colorScheme.surface
         ) {
@@ -737,6 +742,15 @@ fun ValidationAndConverterDialog(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("Project Validator & Version Converter", style = MaterialTheme.typography.titleLarge)
                         Text("Target: $effectiveTargetLabel", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    }
+                    if (issues.isNotEmpty()) {
+                        IconButton(onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            val text = issues.joinToString("\n") {
+                                "[${it.severity}] (${it.ruleCode}) ${it.filePath}:${it.line} - ${it.message}"
+                            }
+                            cm.setPrimaryClip(ClipData.newPlainText("Validation Issues", text))
+                        }) { Icon(Icons.Default.ContentCopy, "Copy details") }
                     }
                     IconButton(onClick = onOpenValidationSettings) { Icon(Icons.Default.Settings, "Validation settings") }
                     IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, "Close") }
@@ -820,7 +834,7 @@ fun VersionHistoryDialog(
 
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(
-            modifier = Modifier.fillMaxSize().padding(12.dp),
+            modifier = Modifier.fillMaxSize().navigationBarsPadding().imePadding().padding(12.dp),
             shape = RoundedCornerShape(18.dp),
             color = MaterialTheme.colorScheme.surface
         ) {

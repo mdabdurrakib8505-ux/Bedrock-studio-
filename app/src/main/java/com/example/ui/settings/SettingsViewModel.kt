@@ -5,6 +5,8 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.datastore.SettingsDataStore
+import com.example.core.diagnostics.DiagnosticsSnapshot
+import com.example.core.diagnostics.StudioDiagnostics
 import com.example.core.model.AccentTheme
 import com.example.core.model.AddonProject
 import com.example.core.model.AiProviderProfile
@@ -22,13 +24,16 @@ import com.example.data.workspace.ProjectWorkspaceManager
 import com.example.ui.StudioSharedState
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.io.File
 import java.util.UUID
 import javax.inject.Inject
 
@@ -58,7 +63,10 @@ class SettingsViewModel @Inject constructor(
     val trashItemsFlow: StateFlow<List<TrashEntry>> = workspaceManager.trashItemsFlow
     val storageStatsFlow: StateFlow<Pair<Int, Long>> = workspaceManager.observeProjects()
         .map { list -> list.size to workspaceManager.calculateStorageBytes(workspaceManager.projectsRootDir) }
+        .flowOn(Dispatchers.IO)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0 to 0L)
+
+    val diagnosticsFlow: StateFlow<DiagnosticsSnapshot> = StudioDiagnostics.snapshotFlow
 
     val usageFlow: StateFlow<Pair<Long, Double>> = settingsDataStore.totalTokensFlow.stateIn(
         viewModelScope, SharingStarted.WhileSubscribed(5000), 0L to 0.0
@@ -222,6 +230,27 @@ class SettingsViewModel @Inject constructor(
             onSuccess = { _statusMessage.value = "Settings restored" },
             onFailure = { _statusMessage.value = "Restore failed: ${it.message}" }
         )
+    }
+
+    fun sampleDiagnostics() {
+        StudioDiagnostics.sampleMemoryNow()
+        StudioDiagnostics.refreshSnapshot()
+    }
+
+    fun buildRedactedDiagnosticsReport(): String = StudioDiagnostics.buildRedactedReport(context)
+
+    fun exportProblemBundleZip(): File? = runCatching {
+        StudioDiagnostics.exportProblemBundle(File(context.filesDir, "exports"), context)
+    }.getOrNull()
+
+    fun resetUiState() {
+        val count = StudioDiagnostics.resetUiState()
+        _statusMessage.value = "Reset UI overlays across $count handler(s)"
+    }
+
+    fun restartBackgroundWorkers() {
+        val count = StudioDiagnostics.restartBackgroundWorkers()
+        _statusMessage.value = "Restarted $count background worker group(s)"
     }
 
     fun clearStatus() { _statusMessage.value = null }

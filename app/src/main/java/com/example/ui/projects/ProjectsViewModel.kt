@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.core.database.FilePinEntity
 import com.example.core.datastore.SettingsDataStore
+import com.example.core.diagnostics.StudioDiagnostics
 import com.example.core.model.AddonProject
 import com.example.core.model.ArchiveProgress
 import com.example.core.model.ConflictResolution
@@ -23,6 +24,9 @@ import com.example.core.model.StudioSettings
 import com.example.core.model.TrashEntry
 import com.example.core.model.ValidationIssue
 import com.example.data.archive.AddonArchiveManager
+import com.example.data.archive.ArchiveScanResult
+import com.example.data.archive.DetectedPackItem
+import com.example.data.archive.ScannedArchivePair
 import com.example.data.history.VersionHistoryManager
 import com.example.data.validation.AddonValidator
 import com.example.data.validation.VersionConverter
@@ -84,6 +88,7 @@ data class ProjectsUiState(
     val undoLabel: String? = null,
     val pendingImportUri: Uri? = null,
     val pendingImportName: String? = null,
+    val pendingArchiveScan: ArchiveScanResult? = null,
     val importConflicts: List<ImportConflict> = emptyList(),
     val importReport: ImportReport? = null,
     val lastCompletedImportReport: ImportReport? = null,
@@ -138,6 +143,7 @@ class ProjectsViewModel @Inject constructor(
     val uiState: StateFlow<ProjectsUiState> = _uiState.asStateFlow()
 
     private var importJob: Job? = null
+    private var refreshFilesJob: Job? = null
     private val importCancelled = AtomicBoolean(false)
 
     val settingsFlow = settingsDataStore.settingsFlow.stateIn(
@@ -145,6 +151,25 @@ class ProjectsViewModel @Inject constructor(
     )
 
     init {
+        StudioDiagnostics.uiResetHandlers["projects"] = {
+            importCancelled.set(true)
+            importJob?.cancel()
+            archiveManager.cleanupScan(_uiState.value.pendingArchiveScan)
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    importProgress = null,
+                    pendingArchiveScan = null,
+                    removeDialogProjects = emptyList(),
+                    pendingGraphImpact = null,
+                    overviewSummary = null,
+                    showValidatorSheet = false,
+                    importReport = null,
+                    statusMessage = null
+                )
+            }
+        }
+        StudioDiagnostics.workerRestartHandlers["projects"] = { refreshFiles() }
         viewModelScope.launch {
             combine(
                 workspaceManager.observeProjects(),
@@ -206,17 +231,22 @@ class ProjectsViewModel @Inject constructor(
 
     fun createProject(name: String, desc: String, template: ProjectTemplate, mcVersion: MinecraftTargetVersion) {
         viewModelScope.launch {
+            StudioDiagnostics.trackJob("projects_create")
             _uiState.update { it.copy(isBusy = true) }
-            val created = workspaceManager.createProject(name, desc, template, mcVersion)
-            historyManager.createSnapshot(created, "Initial template", isAuto = true)
-            _uiState.update {
-                it.copy(
-                    isBusy = false,
-                    expandedFolders = setOf(created.bpDirName, created.rpDirName),
-                    statusMessage = "Created '${created.name}'"
-                )
+            try {
+                val created = workspaceManager.createProject(name, desc, template, mcVersion)
+                historyManager.createSnapshot(created, "Initial template", isAuto = true)
+                _uiState.update {
+                    it.copy(
+                        expandedFolders = setOf(created.bpDirName, created.rpDirName),
+                        statusMessage = "Created '${created.name}'"
+                    )
+                }
+                refreshFiles()
+            } finally {
+                _uiState.update { it.copy(isBusy = false) }
+                StudioDiagnostics.finishJob("projects_create")
             }
-            refreshFiles()
         }
     }
 
@@ -237,13 +267,18 @@ class ProjectsViewModel @Inject constructor(
 
     fun duplicateProject(projectId: String) {
         viewModelScope.launch {
+            StudioDiagnostics.trackJob("projects_duplicate")
             _uiState.update { it.copy(isBusy = true) }
-            val copy = workspaceManager.duplicateProject(projectId)
-            _uiState.update {
-                it.copy(
-                    isBusy = false,
-                    statusMessage = if (copy != null) "Duplicated as '${copy.name}'" else "Duplicate failed"
-                )
+            try {
+                val copy = workspaceManager.duplicateProject(projectId)
+                _uiState.update {
+                    it.copy(
+                        statusMessage = if (copy != null) "Duplicated as '${copy.name}'" else "Duplicate failed"
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(isBusy = false) }
+                StudioDiagnostics.finishJob("projects_duplicate")
             }
         }
     }
@@ -321,21 +356,26 @@ class ProjectsViewModel @Inject constructor(
             )
         }
         viewModelScope.launch {
-            val moved = mutableListOf<TrashEntry>()
-            for (proj in targets) {
-                val entry = workspaceManager.moveProjectToTrash(proj.id, deleteExtras = deleteExtras)
-                if (entry != null) moved += entry
-                sharedState.notifyProjectDeleted(proj.id)
-            }
-            val singleUndo = if (moved.size == 1) moved.first() else null
-            _uiState.update {
-                it.copy(
-                    isBusy = false,
-                    undoTrashPrompt = singleUndo,
-                    statusMessage = if (moved.size > 1) {
-                        "Moved ${moved.size} projects to Trash (30-day recovery in Settings)"
-                    } else null
-                )
+            StudioDiagnostics.trackJob("projects_trash")
+            try {
+                val moved = mutableListOf<TrashEntry>()
+                for (proj in targets) {
+                    val entry = workspaceManager.moveProjectToTrash(proj.id, deleteExtras = deleteExtras)
+                    if (entry != null) moved += entry
+                    sharedState.notifyProjectDeleted(proj.id)
+                }
+                val singleUndo = if (moved.size == 1) moved.first() else null
+                _uiState.update {
+                    it.copy(
+                        undoTrashPrompt = singleUndo,
+                        statusMessage = if (moved.size > 1) {
+                            "Moved ${moved.size} projects to Trash (30-day recovery in Settings)"
+                        } else null
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(isBusy = false) }
+                StudioDiagnostics.finishJob("projects_trash")
             }
         }
     }
@@ -352,19 +392,22 @@ class ProjectsViewModel @Inject constructor(
             )
         }
         viewModelScope.launch {
-            targets.forEach { proj ->
-                workspaceManager.removeProjectFromListOnly(proj.id)
-                sharedState.notifyProjectDeleted(proj.id)
-            }
-            _uiState.update {
-                it.copy(
-                    isBusy = false,
-                    statusMessage = if (targets.size == 1) {
-                        "Removed '${targets.first().name}' from list (files kept on device)"
-                    } else {
-                        "Removed ${targets.size} projects from list (files kept on device)"
-                    }
-                )
+            try {
+                targets.forEach { proj ->
+                    workspaceManager.removeProjectFromListOnly(proj.id)
+                    sharedState.notifyProjectDeleted(proj.id)
+                }
+                _uiState.update {
+                    it.copy(
+                        statusMessage = if (targets.size == 1) {
+                            "Removed '${targets.first().name}' from list (files kept on device)"
+                        } else {
+                            "Removed ${targets.size} projects from list (files kept on device)"
+                        }
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(isBusy = false) }
             }
         }
     }
@@ -372,28 +415,30 @@ class ProjectsViewModel @Inject constructor(
     fun exportBackupAndMoveToTrash(project: AddonProject, format: ExportFormat, targetUri: Uri, deleteExtras: Boolean) {
         _uiState.update { it.copy(removeDialogProjects = emptyList(), isBusy = true) }
         viewModelScope.launch {
-            val res = archiveManager.exportPackToUri(project, format, bumpPatchVersion = false, targetUri = targetUri)
-            res.fold(
-                onSuccess = {
-                    val entry = workspaceManager.moveProjectToTrash(project.id, deleteExtras = deleteExtras)
-                    sharedState.notifyProjectDeleted(project.id)
-                    _uiState.update {
-                        it.copy(
-                            isBusy = false,
-                            undoTrashPrompt = entry,
-                            statusMessage = "Backup saved; moved '${project.name}' to Trash"
-                        )
+            StudioDiagnostics.trackJob("projects_backup_delete")
+            try {
+                val res = archiveManager.exportPackToUri(project, format, bumpPatchVersion = false, targetUri = targetUri)
+                res.fold(
+                    onSuccess = {
+                        val entry = workspaceManager.moveProjectToTrash(project.id, deleteExtras = deleteExtras)
+                        sharedState.notifyProjectDeleted(project.id)
+                        _uiState.update {
+                            it.copy(
+                                undoTrashPrompt = entry,
+                                statusMessage = "Backup saved; moved '${project.name}' to Trash"
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        _uiState.update {
+                            it.copy(statusMessage = "Backup failed (${err.message}); project was NOT deleted")
+                        }
                     }
-                },
-                onFailure = { err ->
-                    _uiState.update {
-                        it.copy(
-                            isBusy = false,
-                            statusMessage = "Backup failed (${err.message}); project was NOT deleted"
-                        )
-                    }
-                }
-            )
+                )
+            } finally {
+                _uiState.update { it.copy(isBusy = false) }
+                StudioDiagnostics.finishJob("projects_backup_delete")
+            }
         }
     }
 
@@ -762,26 +807,164 @@ class ProjectsViewModel @Inject constructor(
     }
 
     fun handleIncomingImport(uri: Uri, displayName: String, intoActiveProject: Boolean) {
-        viewModelScope.launch {
-            _uiState.update { it.copy(isBusy = true) }
-            val targetProj = if (intoActiveProject) _uiState.value.activeProject else null
-            val conflicts = if (targetProj != null && !displayName.endsWith(".bbmodel", true)) {
-                runCatching { archiveManager.inspectConflicts(uri, targetProj) }.getOrElse { emptyList() }
-            } else emptyList()
-
-            if (conflicts.isNotEmpty()) {
-                _uiState.update {
-                    it.copy(
-                        isBusy = false,
-                        pendingImportUri = uri,
-                        pendingImportName = displayName,
-                        importConflicts = conflicts
-                    )
+        importJob?.cancel()
+        importCancelled.set(false)
+        importJob = viewModelScope.launch {
+            StudioDiagnostics.trackJob("projects_import_inspect")
+            _uiState.update { it.copy(isBusy = true, importProgress = ArchiveProgress(0, 0L, displayName, "Unpacking")) }
+            try {
+                val targetProj = if (intoActiveProject) _uiState.value.activeProject else null
+                if (targetProj != null || displayName.endsWith(".bbmodel", true)) {
+                    val conflicts = if (targetProj != null && !displayName.endsWith(".bbmodel", true)) {
+                        runCatching { archiveManager.inspectConflicts(uri, targetProj) }.getOrElse { emptyList() }
+                    } else emptyList()
+                    if (conflicts.isNotEmpty()) {
+                        _uiState.update {
+                            it.copy(
+                                isBusy = false,
+                                importProgress = null,
+                                pendingImportUri = uri,
+                                pendingImportName = displayName,
+                                importConflicts = conflicts
+                            )
+                        }
+                    } else {
+                        executeImport(uri, displayName, targetProj, ConflictResolution.KEEP_BOTH)
+                    }
+                    return@launch
                 }
-            } else {
-                executeImport(uri, displayName, targetProj, ConflictResolution.KEEP_BOTH)
+
+                val scanRes = archiveManager.inspectArchive(
+                    uri = uri,
+                    displayName = displayName,
+                    isCancelled = { importCancelled.get() },
+                    onProgress = { prog -> _uiState.update { it.copy(importProgress = prog) } }
+                )
+                scanRes.fold(
+                    onSuccess = { scan ->
+                        if (scan.requiresUserPreview) {
+                            _uiState.update {
+                                it.copy(
+                                    isBusy = false,
+                                    importProgress = null,
+                                    pendingArchiveScan = scan
+                                )
+                            }
+                        } else {
+                            confirmArchiveScanImport(
+                                scan = scan,
+                                pairs = scan.pairs,
+                                packs = scan.packs,
+                                createBundle = false,
+                                bundleName = scan.sourceLabel.substringBeforeLast('.')
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        _uiState.update {
+                            it.copy(isBusy = false, importProgress = null, statusMessage = "Import failed: ${err.message}")
+                        }
+                    }
+                )
+            } finally {
+                _uiState.update { it.copy(isBusy = false, importProgress = null) }
+                StudioDiagnostics.finishJob("projects_import_inspect")
             }
         }
+    }
+
+    fun handleIncomingFolderTree(treeUri: Uri) {
+        importJob?.cancel()
+        importCancelled.set(false)
+        importJob = viewModelScope.launch {
+            StudioDiagnostics.trackJob("projects_folder_inspect")
+            _uiState.update { it.copy(isBusy = true, importProgress = ArchiveProgress(0, 0L, "Scanning folder...", "Unpacking")) }
+            try {
+                val res = archiveManager.inspectFolderTree(
+                    treeUri = treeUri,
+                    isCancelled = { importCancelled.get() },
+                    onProgress = { prog -> _uiState.update { it.copy(importProgress = prog) } }
+                )
+                res.fold(
+                    onSuccess = { scan ->
+                        _uiState.update { it.copy(isBusy = false, importProgress = null, pendingArchiveScan = scan) }
+                    },
+                    onFailure = { err ->
+                        _uiState.update { it.copy(isBusy = false, importProgress = null, statusMessage = "Folder import failed: ${err.message}") }
+                    }
+                )
+            } finally {
+                _uiState.update { it.copy(isBusy = false, importProgress = null) }
+                StudioDiagnostics.finishJob("projects_folder_inspect")
+            }
+        }
+    }
+
+    fun confirmArchiveScanImport(
+        scan: ArchiveScanResult,
+        pairs: List<ScannedArchivePair>,
+        packs: List<DetectedPackItem>,
+        createBundle: Boolean,
+        bundleName: String
+    ) {
+        _uiState.update { it.copy(pendingArchiveScan = null, isBusy = true) }
+        importJob?.cancel()
+        importCancelled.set(false)
+        importJob = viewModelScope.launch {
+            StudioDiagnostics.trackJob("projects_import_scanned")
+            try {
+                _uiState.update { it.copy(isBusy = true, importProgress = ArchiveProgress(0, 0L, scan.sourceLabel, "Indexing")) }
+                val res = archiveManager.importScannedArchive(
+                    scan = scan,
+                    pairs = pairs,
+                    packs = packs,
+                    createAsBundle = createBundle,
+                    bundleName = bundleName,
+                    isCancelled = { importCancelled.get() },
+                    onProgress = { prog -> _uiState.update { it.copy(importProgress = prog) } }
+                )
+                res.fold(
+                    onSuccess = { batch ->
+                        batch.reports.forEach { dependencyGraphEngine.invalidate(it.projectId) }
+                        val primary = batch.primaryReport
+                        val summaryMsg = when {
+                            batch.reports.size > 1 && batch.bundleName != null ->
+                                "Imported bundle '${batch.bundleName}' (${batch.reports.size} projects, ${batch.totalFilesImported} files)"
+                            batch.reports.size > 1 ->
+                                "Imported ${batch.reports.size} projects (${batch.totalFilesImported} files)"
+                            primary != null ->
+                                "Imported ${primary.importedFilesCount} files into '${primary.projectName}'" +
+                                    if (!primary.hasActionableProblems) ", no problems found" else ""
+                            else -> "Skipped all packs in archive (${batch.skippedPacksCount} skipped)"
+                        }
+                        _uiState.update {
+                            it.copy(
+                                isBusy = false,
+                                importProgress = null,
+                                importReport = if (primary?.hasActionableProblems == true) primary else null,
+                                lastCompletedImportReport = primary,
+                                statusMessage = summaryMsg
+                            )
+                        }
+                        refreshFiles()
+                    },
+                    onFailure = { err ->
+                        _uiState.update {
+                            it.copy(isBusy = false, importProgress = null, statusMessage = "Import failed: ${err.message}")
+                        }
+                    }
+                )
+            } finally {
+                _uiState.update { it.copy(isBusy = false, importProgress = null) }
+                StudioDiagnostics.finishJob("projects_import_scanned")
+            }
+        }
+    }
+
+    fun cancelArchiveScanImport() {
+        val scan = _uiState.value.pendingArchiveScan
+        archiveManager.cleanupScan(scan)
+        _uiState.update { it.copy(pendingArchiveScan = null, isBusy = false, importProgress = null) }
     }
 
     fun resolveImportConflicts(resolution: ConflictResolution) {
@@ -796,45 +979,46 @@ class ProjectsViewModel @Inject constructor(
         importJob?.cancel()
         importCancelled.set(false)
         importJob = viewModelScope.launch {
-            _uiState.update { it.copy(isBusy = true, importProgress = ArchiveProgress(0, 0L, displayName, "Unpacking")) }
-            archiveManager.importArchiveAsProject(
-                uri = uri,
-                displayName = displayName,
-                targetProject = target,
-                conflictResolution = resolution,
-                isCancelled = { importCancelled.get() },
-                onProgress = { prog -> _uiState.update { it.copy(importProgress = prog) } }
-            ).collect { res ->
-                res.fold(
-                    onSuccess = { report ->
-                        if (report.hasActionableProblems) {
-                            _uiState.update {
-                                it.copy(
-                                    isBusy = false,
-                                    importProgress = null,
-                                    importReport = report,
-                                    lastCompletedImportReport = report
-                                )
+            StudioDiagnostics.trackJob("projects_import_exec")
+            try {
+                _uiState.update { it.copy(isBusy = true, importProgress = ArchiveProgress(0, 0L, displayName, "Unpacking")) }
+                archiveManager.importArchiveAsProject(
+                    uri = uri,
+                    displayName = displayName,
+                    targetProject = target,
+                    conflictResolution = resolution,
+                    isCancelled = { importCancelled.get() },
+                    onProgress = { prog -> _uiState.update { it.copy(importProgress = prog) } }
+                ).collect { res ->
+                    res.fold(
+                        onSuccess = { report ->
+                            if (report.hasActionableProblems) {
+                                _uiState.update {
+                                    it.copy(
+                                        importReport = report,
+                                        lastCompletedImportReport = report
+                                    )
+                                }
+                            } else {
+                                _uiState.update {
+                                    it.copy(
+                                        importReport = null,
+                                        lastCompletedImportReport = report,
+                                        statusMessage = "Imported ${report.importedFilesCount} files into '${report.projectName}', no problems found"
+                                    )
+                                }
                             }
-                        } else {
-                            // No actionable errors/warnings: auto-skip modal and show concise confirmation
-                            _uiState.update {
-                                it.copy(
-                                    isBusy = false,
-                                    importProgress = null,
-                                    importReport = null,
-                                    lastCompletedImportReport = report,
-                                    statusMessage = "Imported ${report.importedFilesCount} files into '${report.projectName}', no problems found"
-                                )
-                            }
+                            dependencyGraphEngine.invalidate(report.projectId)
+                            refreshFiles()
+                        },
+                        onFailure = { err ->
+                            _uiState.update { it.copy(statusMessage = "Import stopped: ${err.message}") }
                         }
-                        dependencyGraphEngine.invalidate(report.projectId)
-                        refreshFiles()
-                    },
-                    onFailure = { err ->
-                        _uiState.update { it.copy(isBusy = false, importProgress = null, statusMessage = "Import stopped: ${err.message}") }
-                    }
-                )
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(isBusy = false, importProgress = null) }
+                StudioDiagnostics.finishJob("projects_import_exec")
             }
         }
     }
@@ -848,7 +1032,8 @@ class ProjectsViewModel @Inject constructor(
     fun cancelImport() {
         importCancelled.set(true)
         importJob?.cancel()
-        _uiState.update { it.copy(isBusy = false, importProgress = null, statusMessage = "Import cancelled") }
+        archiveManager.cleanupScan(_uiState.value.pendingArchiveScan)
+        _uiState.update { it.copy(isBusy = false, importProgress = null, pendingArchiveScan = null, statusMessage = "Import cancelled") }
     }
 
     fun dismissImportReport() {
@@ -858,80 +1043,105 @@ class ProjectsViewModel @Inject constructor(
     fun buildAndInstallInMinecraft(onLaunchIntent: (Intent) -> Unit) {
         val proj = _uiState.value.activeProject ?: return
         viewModelScope.launch {
+            StudioDiagnostics.trackJob("projects_run_mc")
             _uiState.update { it.copy(isBusy = true) }
-            val res = archiveManager.exportPackToFile(proj, ExportFormat.MCADDON, bumpPatchVersion = false)
-            _uiState.update { it.copy(isBusy = false) }
-            res.fold(
-                onSuccess = { file ->
-                    onLaunchIntent(workspaceManager.buildInstallIntoMinecraftIntent(file))
-                },
-                onFailure = { err ->
-                    _uiState.update { it.copy(statusMessage = err.message) }
-                }
-            )
+            try {
+                val res = archiveManager.exportPackToFile(proj, ExportFormat.MCADDON, bumpPatchVersion = false)
+                res.fold(
+                    onSuccess = { file ->
+                        onLaunchIntent(workspaceManager.buildInstallIntoMinecraftIntent(file))
+                    },
+                    onFailure = { err ->
+                        _uiState.update { it.copy(statusMessage = err.message) }
+                    }
+                )
+            } finally {
+                _uiState.update { it.copy(isBusy = false) }
+                StudioDiagnostics.finishJob("projects_run_mc")
+            }
         }
     }
 
     fun exportToShare(format: ExportFormat, bumpVersion: Boolean, onShareFile: (File) -> Unit) {
         val proj = _uiState.value.activeProject ?: return
         viewModelScope.launch {
+            StudioDiagnostics.trackJob("projects_export_share")
             _uiState.update { it.copy(isBusy = true) }
-            val res = archiveManager.exportPackToFile(proj, format, bumpVersion)
-            _uiState.update { it.copy(isBusy = false) }
-            res.fold(
-                onSuccess = { onShareFile(it) },
-                onFailure = { err -> _uiState.update { it.copy(statusMessage = err.message) } }
-            )
+            try {
+                val res = archiveManager.exportPackToFile(proj, format, bumpVersion)
+                res.fold(
+                    onSuccess = { onShareFile(it) },
+                    onFailure = { err -> _uiState.update { it.copy(statusMessage = err.message) } }
+                )
+            } finally {
+                _uiState.update { it.copy(isBusy = false) }
+                StudioDiagnostics.finishJob("projects_export_share")
+            }
         }
     }
 
     fun exportToSafUri(format: ExportFormat, bumpVersion: Boolean, targetUri: Uri) {
         val proj = _uiState.value.activeProject ?: return
         viewModelScope.launch {
+            StudioDiagnostics.trackJob("projects_export_saf")
             _uiState.update { it.copy(isBusy = true) }
-            val res = archiveManager.exportPackToUri(proj, format, bumpVersion, targetUri)
-            _uiState.update {
-                it.copy(
-                    isBusy = false,
-                    statusMessage = res.fold(
-                        onSuccess = { "Exported ${format.label} successfully" },
-                        onFailure = { "Export failed: ${it.message}" }
+            try {
+                val res = archiveManager.exportPackToUri(proj, format, bumpVersion, targetUri)
+                _uiState.update {
+                    it.copy(
+                        statusMessage = res.fold(
+                            onSuccess = { "Exported ${format.label} successfully" },
+                            onFailure = { "Export failed: ${it.message}" }
+                        )
                     )
-                )
+                }
+            } finally {
+                _uiState.update { it.copy(isBusy = false) }
+                StudioDiagnostics.finishJob("projects_export_saf")
             }
         }
     }
 
     fun createCloudBackup(uri: Uri) {
         viewModelScope.launch {
+            StudioDiagnostics.trackJob("projects_cloud_backup")
             _uiState.update { it.copy(isBusy = true) }
-            val res = archiveManager.exportCloudBackupBundle(uri)
-            _uiState.update {
-                it.copy(
-                    isBusy = false,
-                    statusMessage = res.fold(
-                        onSuccess = { "Cloud backup saved ($it files)" },
-                        onFailure = { "Backup error: ${it.message}" }
+            try {
+                val res = archiveManager.exportCloudBackupBundle(uri)
+                _uiState.update {
+                    it.copy(
+                        statusMessage = res.fold(
+                            onSuccess = { "Cloud backup saved ($it files)" },
+                            onFailure = { "Backup error: ${it.message}" }
+                        )
                     )
-                )
+                }
+            } finally {
+                _uiState.update { it.copy(isBusy = false) }
+                StudioDiagnostics.finishJob("projects_cloud_backup")
             }
         }
     }
 
     fun restoreCloudBackup(uri: Uri) {
         viewModelScope.launch {
+            StudioDiagnostics.trackJob("projects_cloud_restore")
             _uiState.update { it.copy(isBusy = true) }
-            val res = archiveManager.restoreCloudBackupBundle(uri)
-            _uiState.update {
-                it.copy(
-                    isBusy = false,
-                    statusMessage = res.fold(
-                        onSuccess = { "Restored $it project(s) from backup" },
-                        onFailure = { "Restore error: ${it.message}" }
+            try {
+                val res = archiveManager.restoreCloudBackupBundle(uri)
+                _uiState.update {
+                    it.copy(
+                        statusMessage = res.fold(
+                            onSuccess = { "Restored $it project(s) from backup" },
+                            onFailure = { "Restore error: ${it.message}" }
+                        )
                     )
-                )
+                }
+                refreshFiles()
+            } finally {
+                _uiState.update { it.copy(isBusy = false) }
+                StudioDiagnostics.finishJob("projects_cloud_restore")
             }
-            refreshFiles()
         }
     }
 
@@ -989,7 +1199,8 @@ class ProjectsViewModel @Inject constructor(
 
     fun refreshFiles() {
         val proj = _uiState.value.activeProject ?: return
-        viewModelScope.launch {
+        refreshFilesJob?.cancel()
+        refreshFilesJob = viewModelScope.launch {
             val list = workspaceManager.listFiles(
                 project = proj,
                 pins = _uiState.value.pins,
@@ -1005,5 +1216,13 @@ class ProjectsViewModel @Inject constructor(
                 )
             }
         }
+    }
+
+    override fun onCleared() {
+        importJob?.cancel()
+        refreshFilesJob?.cancel()
+        StudioDiagnostics.uiResetHandlers.remove("projects")
+        StudioDiagnostics.workerRestartHandlers.remove("projects")
+        super.onCleared()
     }
 }

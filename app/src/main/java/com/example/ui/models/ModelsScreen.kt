@@ -105,6 +105,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.core.model.ModelAnimation
 import com.example.feature.blockbench.BlockbenchWebView
 import com.example.feature.viewer.BedrockModelGlRenderer
 import com.example.feature.viewer.ViewerBackgroundPreset
@@ -115,6 +116,7 @@ import com.example.ui.theme.StudioWarning
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -201,19 +203,23 @@ fun ModelsScreen(
         glViewRef?.requestRender()
     }
 
-    LaunchedEffect(state.animations, state.activeAnimationIndex, state.animTimeSec, state.isPlaying) {
-        renderer.activeAnimation = if (state.activeAnimationIndex >= 0) {
-            state.animations.getOrNull(state.activeAnimationIndex)
-        } else null
-        renderer.animationTimeSec = state.animTimeSec
+    LaunchedEffect(state.activeScopedAnimation, state.activeAnimationIndex, state.isPlaying) {
+        val activeAnim = state.activeScopedAnimation?.animation
+            ?: if (state.activeAnimationIndex >= 0) state.animations.getOrNull(state.activeAnimationIndex) else null
+        renderer.activeAnimation = activeAnim
         glViewRef?.let { gv ->
-            gv.renderMode = if (state.isPlaying && state.activeAnimationIndex >= 0) {
+            gv.renderMode = if (state.isPlaying && activeAnim != null) {
                 GLSurfaceView.RENDERMODE_CONTINUOUSLY
             } else {
                 GLSurfaceView.RENDERMODE_WHEN_DIRTY
             }
-            if (!state.isPlaying || state.activeAnimationIndex < 0) gv.requestRender()
+            if (!state.isPlaying || activeAnim == null) gv.requestRender()
         }
+    }
+
+    DisposableEffect(renderer) {
+        viewModel.attachGlRenderer(renderer)
+        onDispose { viewModel.attachGlRenderer(null) }
     }
 
     DisposableEffect(lifecycleOwner, glViewRef) {
@@ -567,12 +573,10 @@ fun ModelsScreen(
 
     if (showAnimPicker) {
         AnimationPickerDialog(
-            animationFiles = state.animationFiles,
-            selectedAnimationPath = state.selectedAnimationPath,
-            animations = state.animations,
-            activeAnimationIndex = state.activeAnimationIndex,
-            onSelectAnimationFile = { viewModel.loadAnimationFile(it) },
-            onSelectAnimationIndex = { viewModel.selectAnimationIndex(it) },
+            catalog = state.scopedAnimationCatalog,
+            activeScopedAnimation = state.activeScopedAnimation,
+            onSelectScopedAnimation = { viewModel.selectScopedAnimation(it) },
+            onOpenBpAnimationInEditor = { path -> viewModel.openFileInCode(path, 1) },
             onDismiss = { showAnimPicker = false }
         )
     }
@@ -960,52 +964,88 @@ private fun ControlsAndInspectorColumn(
             }
         }
 
-        // Animation Picker + Playback Bar (hidden when 0 animations exist in project)
-        if (state.animations.isNotEmpty() || state.animationFiles.isNotEmpty()) {
-            val anim = if (state.activeAnimationIndex >= 0) {
-                state.animations.getOrNull(state.activeAnimationIndex)
-            } else null
+        // Scoped Animation Picker + Playback Bar + Controller States (isolated recomposition)
+        val catalog = state.scopedAnimationCatalog
+        val hasAnyCatalogAnims = catalog != null && (
+            catalog.playableAnimations.isNotEmpty() ||
+                catalog.extraRpBoneMatches.isNotEmpty() ||
+                catalog.bpServerSideAnimations.isNotEmpty()
+            )
+        if (hasAnyCatalogAnims || state.animations.isNotEmpty()) {
+            val anim = state.activeScopedAnimation?.animation
+                ?: if (state.activeAnimationIndex >= 0) state.animations.getOrNull(state.activeAnimationIndex) else null
+            val playableCount = catalog?.playableAnimations?.size ?: state.animations.size
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                OutlinedButton(onClick = onOpenAnimPicker) {
-                    Text(
-                        text = anim?.name?.substringAfterLast('.') ?: "None (Bind Pose)",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Icon(Icons.Default.KeyboardArrowDown, null, modifier = Modifier.size(16.dp))
-                }
-                IconButton(
-                    onClick = { viewModel.togglePlayAnimation() },
-                    enabled = state.animations.isNotEmpty()
+            ScopedAnimationPlaybackBar(
+                activeAnimation = anim,
+                playableCount = playableCount,
+                isPlaying = state.isPlaying,
+                animSpeed = state.animSpeed,
+                animLoop = state.animLoop,
+                animTimeFlow = viewModel.animTimeFlow,
+                onOpenAnimPicker = onOpenAnimPicker,
+                onTogglePlay = { viewModel.togglePlayAnimation() },
+                onSeekTime = { viewModel.setAnimTime(it) },
+                onCycleSpeed = {
+                    val next = if (state.animSpeed >= 2f) 0.5f else state.animSpeed + 0.5f
+                    viewModel.setAnimSpeed(next)
+                },
+                onToggleLoop = { viewModel.toggleAnimLoop() }
+            )
+
+            // Animation controller state chips (entity-linked controllers)
+            if (catalog != null && catalog.linkedControllers.isNotEmpty()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(if (state.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, "Play/Pause animation")
-                }
-                Slider(
-                    value = state.animTimeSec,
-                    onValueChange = { viewModel.setAnimTime(it) },
-                    valueRange = 0f..(anim?.lengthSeconds?.coerceAtLeast(0.5f) ?: 2f),
-                    enabled = anim != null,
-                    modifier = Modifier.weight(1f)
-                )
-                Text(
-                    text = "${String.format("%.1f", state.animSpeed)}x",
-                    style = MaterialTheme.typography.labelMedium,
-                    modifier = Modifier.clickable {
-                        val next = if (state.animSpeed >= 2f) 0.5f else state.animSpeed + 0.5f
-                        viewModel.setAnimSpeed(next)
+                    catalog.linkedControllers.forEach { group ->
+                        val activeSt = state.activeControllerStates[group.controller.id] ?: group.controller.initialState
+                        val ctrlShort = group.controller.id.substringAfterLast('.')
+                        Text("$ctrlShort:", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                        group.controller.states.keys.forEach { stName ->
+                            FilterChip(
+                                selected = activeSt == stName,
+                                onClick = { viewModel.selectControllerState(group.controller.id, stName) },
+                                label = { Text(stName, maxLines = 1) }
+                            )
+                        }
                     }
-                )
-                IconButton(onClick = { viewModel.toggleAnimLoop() }) {
-                    Icon(
-                        Icons.Default.Repeat,
-                        "Toggle loop",
-                        tint = if (state.animLoop) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                }
+            }
+
+            // Bone mismatch or animation parse warnings pill
+            val activeScoped = state.activeScopedAnimation
+            val warnSummary = when {
+                activeScoped != null && activeScoped.animation.warnings.isNotEmpty() -> activeScoped.animation.warnings.first()
+                activeScoped != null && activeScoped.unmatchedAnimBones.isNotEmpty() ->
+                    "Anim targets ${activeScoped.unmatchedAnimBones.size} bone(s) missing from this geometry"
+                else -> null
+            }
+            if (warnSummary != null) {
+                Surface(
+                    color = StudioWarning.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { viewModel.setDiagnosticsSheetVisible(true) }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(Icons.Default.Warning, null, tint = StudioWarning, modifier = Modifier.size(14.dp))
+                        Text(
+                            warnSummary,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StudioWarning,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
             }
         }
@@ -1119,6 +1159,62 @@ private fun ControlsAndInspectorColumn(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun ScopedAnimationPlaybackBar(
+    activeAnimation: ModelAnimation?,
+    playableCount: Int,
+    isPlaying: Boolean,
+    animSpeed: Float,
+    animLoop: Boolean,
+    animTimeFlow: StateFlow<Float>,
+    onOpenAnimPicker: () -> Unit,
+    onTogglePlay: () -> Unit,
+    onSeekTime: (Float) -> Unit,
+    onCycleSpeed: () -> Unit,
+    onToggleLoop: () -> Unit
+) {
+    val animTimeSec by animTimeFlow.collectAsStateWithLifecycle()
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        OutlinedButton(onClick = onOpenAnimPicker) {
+            Text(
+                text = activeAnimation?.name?.substringAfterLast('.') ?: "Bind Pose ($playableCount)",
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Icon(Icons.Default.KeyboardArrowDown, null, modifier = Modifier.size(16.dp))
+        }
+        IconButton(
+            onClick = onTogglePlay,
+            enabled = playableCount > 0 || activeAnimation != null
+        ) {
+            Icon(if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, "Play/Pause animation")
+        }
+        Slider(
+            value = animTimeSec.coerceIn(0f, activeAnimation?.lengthSeconds?.coerceAtLeast(0.5f) ?: 2f),
+            onValueChange = onSeekTime,
+            valueRange = 0f..(activeAnimation?.lengthSeconds?.coerceAtLeast(0.5f) ?: 2f),
+            enabled = activeAnimation != null,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = "${String.format("%.1f", animSpeed)}x",
+            style = MaterialTheme.typography.labelMedium,
+            modifier = Modifier.clickable(onClick = onCycleSpeed)
+        )
+        IconButton(onClick = onToggleLoop) {
+            Icon(
+                Icons.Default.Repeat,
+                "Toggle loop",
+                tint = if (animLoop) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }

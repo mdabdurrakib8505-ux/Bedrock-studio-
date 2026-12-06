@@ -3,6 +3,7 @@ package com.example.ui.git
 import android.content.Intent
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.core.diagnostics.StudioDiagnostics
 import com.example.core.model.AddonProject
 import com.example.core.model.GitHubBranchInfo
 import com.example.core.model.GitHubCommitInfo
@@ -17,6 +18,7 @@ import com.example.data.github.LocalGitChange
 import com.example.data.github.StagedPull
 import com.example.ui.StudioSharedState
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -24,6 +26,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import javax.inject.Inject
 
@@ -60,12 +63,42 @@ class GitViewModel @Inject constructor(
     val uiState: StateFlow<GitUiState> = _uiState.asStateFlow()
 
     private var pollJob: Job? = null
+    private var devicePollJob: Job? = null
+    private var repoDetailsJob: Job? = null
+    private var localChangesJob: Job? = null
 
     init {
+        StudioDiagnostics.uiResetHandlers["git"] = {
+            pollJob?.cancel()
+            devicePollJob?.cancel()
+            repoDetailsJob?.cancel()
+            localChangesJob?.cancel()
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    isPollingBuild = false,
+                    stagedPull = null,
+                    selectedCommitFiles = null,
+                    deviceFlowCode = null,
+                    conflictWarning = null,
+                    statusMessage = null
+                )
+            }
+        }
+        StudioDiagnostics.workerRestartHandlers["git"] = {
+            refreshLocalChanges()
+            val cfg = _uiState.value.projectConfig
+            if (cfg != null && gitHubRepo.hasToken()) {
+                loadRepoDetails(cfg.owner, cfg.repo, cfg.branch)
+            }
+        }
         viewModelScope.launch {
             sharedState.activeProjectFlow.collect { proj ->
-                val cfg = proj?.let { gitHubRepo.readProjectConfig(it) }
-                val changes = proj?.let { gitHubRepo.computeLocalChanges(it) } ?: emptyList()
+                val (cfg, changes) = withContext(Dispatchers.IO) {
+                    val c = proj?.let { gitHubRepo.readProjectConfig(it) }
+                    val ch = proj?.let { gitHubRepo.computeLocalChanges(it) } ?: emptyList()
+                    c to ch
+                }
                 _uiState.update {
                     it.copy(
                         activeProject = proj,
@@ -94,22 +127,29 @@ class GitViewModel @Inject constructor(
 
     fun startOAuthDeviceFlow(clientId: String) {
         viewModelScope.launch {
+            StudioDiagnostics.trackJob("git_oauth")
             _uiState.update { it.copy(isBusy = true) }
-            val res = gitHubRepo.requestDeviceCode(clientId)
-            res.fold(
-                onSuccess = { code ->
-                    _uiState.update { it.copy(isBusy = false, deviceFlowCode = code) }
-                    pollDeviceFlow(clientId, code)
-                },
-                onFailure = { err ->
-                    _uiState.update { it.copy(isBusy = false, statusMessage = err.message) }
-                }
-            )
+            try {
+                val res = gitHubRepo.requestDeviceCode(clientId)
+                res.fold(
+                    onSuccess = { code ->
+                        _uiState.update { it.copy(isBusy = false, deviceFlowCode = code) }
+                        pollDeviceFlow(clientId, code)
+                    },
+                    onFailure = { err ->
+                        _uiState.update { it.copy(isBusy = false, statusMessage = err.message) }
+                    }
+                )
+            } finally {
+                _uiState.update { it.copy(isBusy = false) }
+                StudioDiagnostics.finishJob("git_oauth")
+            }
         }
     }
 
     private fun pollDeviceFlow(clientId: String, code: GhDeviceCodeResponse) {
-        viewModelScope.launch {
+        devicePollJob?.cancel()
+        devicePollJob = viewModelScope.launch {
             repeat(24) {
                 delay((code.interval.coerceAtLeast(5)) * 1000L)
                 val res = gitHubRepo.pollDeviceToken(clientId, code.deviceCode).getOrNull()
@@ -124,16 +164,22 @@ class GitViewModel @Inject constructor(
 
     fun verifyAndLoadRepos() {
         viewModelScope.launch {
+            StudioDiagnostics.trackJob("git_verify_repos")
             _uiState.update { it.copy(isBusy = true) }
-            val userRes = gitHubRepo.verifyAuth()
-            val reposRes = gitHubRepo.listRepos()
-            _uiState.update {
-                it.copy(
-                    isBusy = false,
-                    username = userRes.getOrNull()?.login,
-                    repos = reposRes.getOrDefault(emptyList()),
-                    statusMessage = userRes.exceptionOrNull()?.message ?: reposRes.exceptionOrNull()?.message
-                )
+            try {
+                val userRes = gitHubRepo.verifyAuth()
+                val reposRes = gitHubRepo.listRepos()
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        username = userRes.getOrNull()?.login,
+                        repos = reposRes.getOrDefault(emptyList()),
+                        statusMessage = userRes.exceptionOrNull()?.message ?: reposRes.exceptionOrNull()?.message
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(isBusy = false) }
+                StudioDiagnostics.finishJob("git_verify_repos")
             }
         }
     }
@@ -141,25 +187,33 @@ class GitViewModel @Inject constructor(
     fun createRepoAndLink(name: String, description: String, isPrivate: Boolean) {
         val proj = _uiState.value.activeProject ?: return
         viewModelScope.launch {
+            StudioDiagnostics.trackJob("git_create_repo")
             _uiState.update { it.copy(isBusy = true) }
-            val res = gitHubRepo.createRepo(name, description, isPrivate)
-            res.fold(
-                onSuccess = { repo ->
-                    gitHubRepo.generateDefaultGitignore(proj)
-                    linkRepo(repo.ownerLogin, repo.name, repo.defaultBranch)
-                },
-                onFailure = { err ->
-                    _uiState.update { it.copy(isBusy = false, statusMessage = err.message) }
-                }
-            )
+            try {
+                val res = gitHubRepo.createRepo(name, description, isPrivate)
+                res.fold(
+                    onSuccess = { repo ->
+                        withContext(Dispatchers.IO) { gitHubRepo.generateDefaultGitignore(proj) }
+                        linkRepo(repo.ownerLogin, repo.name, repo.defaultBranch)
+                    },
+                    onFailure = { err ->
+                        _uiState.update { it.copy(isBusy = false, statusMessage = err.message) }
+                    }
+                )
+            } finally {
+                _uiState.update { it.copy(isBusy = false) }
+                StudioDiagnostics.finishJob("git_create_repo")
+            }
         }
     }
 
     fun linkRepo(owner: String, repo: String, branch: String) {
         val proj = _uiState.value.activeProject ?: return
         viewModelScope.launch {
-            gitHubRepo.linkProjectToRepo(proj, owner, repo, branch)
-            val cfg = gitHubRepo.readProjectConfig(proj)
+            val cfg = withContext(Dispatchers.IO) {
+                gitHubRepo.linkProjectToRepo(proj, owner, repo, branch)
+                gitHubRepo.readProjectConfig(proj)
+            }
             _uiState.update { it.copy(projectConfig = cfg, isBusy = false, statusMessage = "Linked $owner/$repo ($branch)") }
             loadRepoDetails(owner, repo, branch)
         }
@@ -167,17 +221,25 @@ class GitViewModel @Inject constructor(
 
     fun generateGitignore() {
         val proj = _uiState.value.activeProject ?: return
-        gitHubRepo.generateDefaultGitignore(proj)
-        refreshLocalChanges()
-        _uiState.update { it.copy(statusMessage = "Generated .gitignore") }
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { gitHubRepo.generateDefaultGitignore(proj) }
+            refreshLocalChanges()
+            _uiState.update { it.copy(statusMessage = "Generated .gitignore") }
+        }
     }
 
     fun loadRepoDetails(owner: String, repo: String, branch: String) {
-        viewModelScope.launch {
-            val branches = gitHubRepo.listBranches(owner, repo).getOrDefault(emptyList())
-            val commits = gitHubRepo.listCommits(owner, repo, branch).getOrDefault(emptyList())
-            val runs = gitHubRepo.listWorkflowRuns(owner, repo, branch).getOrDefault(emptyList())
-            _uiState.update { it.copy(branches = branches, commits = commits, workflowRuns = runs) }
+        repoDetailsJob?.cancel()
+        repoDetailsJob = viewModelScope.launch {
+            StudioDiagnostics.trackJob("git_repo_details")
+            try {
+                val branches = gitHubRepo.listBranches(owner, repo).getOrDefault(emptyList())
+                val commits = gitHubRepo.listCommits(owner, repo, branch).getOrDefault(emptyList())
+                val runs = gitHubRepo.listWorkflowRuns(owner, repo, branch).getOrDefault(emptyList())
+                _uiState.update { it.copy(branches = branches, commits = commits, workflowRuns = runs) }
+            } finally {
+                StudioDiagnostics.finishJob("git_repo_details")
+            }
         }
     }
 
@@ -185,18 +247,27 @@ class GitViewModel @Inject constructor(
         val cfg = _uiState.value.projectConfig ?: return
         val proj = _uiState.value.activeProject ?: return
         viewModelScope.launch {
+            StudioDiagnostics.trackJob("git_create_branch")
             _uiState.update { it.copy(isBusy = true) }
-            val res = gitHubRepo.createBranch(cfg.owner, cfg.repo, newBranch, cfg.branch)
-            res.fold(
-                onSuccess = { b ->
-                    gitHubRepo.linkProjectToRepo(proj, cfg.owner, cfg.repo, b.name)
-                    _uiState.update { it.copy(isBusy = false, projectConfig = gitHubRepo.readProjectConfig(proj), statusMessage = "Switched to branch ${b.name}") }
-                    loadRepoDetails(cfg.owner, cfg.repo, b.name)
-                },
-                onFailure = { err ->
-                    _uiState.update { it.copy(isBusy = false, statusMessage = err.message) }
-                }
-            )
+            try {
+                val res = gitHubRepo.createBranch(cfg.owner, cfg.repo, newBranch, cfg.branch)
+                res.fold(
+                    onSuccess = { b ->
+                        val updatedCfg = withContext(Dispatchers.IO) {
+                            gitHubRepo.linkProjectToRepo(proj, cfg.owner, cfg.repo, b.name)
+                            gitHubRepo.readProjectConfig(proj)
+                        }
+                        _uiState.update { it.copy(isBusy = false, projectConfig = updatedCfg, statusMessage = "Switched to branch ${b.name}") }
+                        loadRepoDetails(cfg.owner, cfg.repo, b.name)
+                    },
+                    onFailure = { err ->
+                        _uiState.update { it.copy(isBusy = false, statusMessage = err.message) }
+                    }
+                )
+            } finally {
+                _uiState.update { it.copy(isBusy = false) }
+                StudioDiagnostics.finishJob("git_create_branch")
+            }
         }
     }
 
@@ -213,16 +284,22 @@ class GitViewModel @Inject constructor(
     fun stagePull() {
         val proj = _uiState.value.activeProject ?: return
         viewModelScope.launch {
+            StudioDiagnostics.trackJob("git_stage_pull")
             _uiState.update { it.copy(isBusy = true) }
-            val res = gitHubRepo.stagePull(proj)
-            res.fold(
-                onSuccess = { staged ->
-                    _uiState.update { it.copy(isBusy = false, stagedPull = staged) }
-                },
-                onFailure = { err ->
-                    _uiState.update { it.copy(isBusy = false, statusMessage = err.message) }
-                }
-            )
+            try {
+                val res = gitHubRepo.stagePull(proj)
+                res.fold(
+                    onSuccess = { staged ->
+                        _uiState.update { it.copy(isBusy = false, stagedPull = staged) }
+                    },
+                    onFailure = { err ->
+                        _uiState.update { it.copy(isBusy = false, statusMessage = err.message) }
+                    }
+                )
+            } finally {
+                _uiState.update { it.copy(isBusy = false) }
+                StudioDiagnostics.finishJob("git_stage_pull")
+            }
         }
     }
 
@@ -230,24 +307,33 @@ class GitViewModel @Inject constructor(
         val proj = _uiState.value.activeProject ?: return
         val staged = _uiState.value.stagedPull ?: return
         viewModelScope.launch {
+            StudioDiagnostics.trackJob("git_apply_pull")
             _uiState.update { it.copy(isBusy = true) }
-            val res = gitHubRepo.applyStagedPull(proj, staged)
-            res.fold(
-                onSuccess = { count ->
-                    _uiState.update {
-                        it.copy(
-                            isBusy = false,
-                            stagedPull = null,
-                            projectConfig = gitHubRepo.readProjectConfig(proj),
-                            localChanges = gitHubRepo.computeLocalChanges(proj),
-                            statusMessage = "Pulled $count file(s) from GitHub"
-                        )
+            try {
+                val res = gitHubRepo.applyStagedPull(proj, staged)
+                res.fold(
+                    onSuccess = { count ->
+                        val (cfg, ch) = withContext(Dispatchers.IO) {
+                            gitHubRepo.readProjectConfig(proj) to gitHubRepo.computeLocalChanges(proj)
+                        }
+                        _uiState.update {
+                            it.copy(
+                                isBusy = false,
+                                stagedPull = null,
+                                projectConfig = cfg,
+                                localChanges = ch,
+                                statusMessage = "Pulled $count file(s) from GitHub"
+                            )
+                        }
+                    },
+                    onFailure = { err ->
+                        _uiState.update { it.copy(isBusy = false, statusMessage = err.message) }
                     }
-                },
-                onFailure = { err ->
-                    _uiState.update { it.copy(isBusy = false, statusMessage = err.message) }
-                }
-            )
+                )
+            } finally {
+                _uiState.update { it.copy(isBusy = false) }
+                StudioDiagnostics.finishJob("git_apply_pull")
+            }
         }
     }
 
@@ -268,46 +354,59 @@ class GitViewModel @Inject constructor(
 
     fun refreshLocalChanges() {
         val proj = _uiState.value.activeProject ?: return
-        _uiState.update { it.copy(localChanges = gitHubRepo.computeLocalChanges(proj)) }
+        localChangesJob?.cancel()
+        localChangesJob = viewModelScope.launch(Dispatchers.IO) {
+            val ch = gitHubRepo.computeLocalChanges(proj)
+            _uiState.update { it.copy(localChanges = ch) }
+        }
     }
 
     fun pushChanges(force: Boolean = false) {
         val proj = _uiState.value.activeProject ?: return
         val cfg = _uiState.value.projectConfig ?: return
         viewModelScope.launch {
+            StudioDiagnostics.trackJob("git_push")
             _uiState.update { it.copy(isBusy = true, conflictWarning = null) }
-            val res = gitHubRepo.pushChanges(proj, _uiState.value.commitMessage, forceIfDiverged = force)
-            res.fold(
-                onSuccess = { sha ->
-                    _uiState.update {
-                        it.copy(
-                            isBusy = false,
-                            commitMessage = "",
-                            projectConfig = gitHubRepo.readProjectConfig(proj),
-                            localChanges = gitHubRepo.computeLocalChanges(proj),
-                            statusMessage = "Pushed commit ${sha.take(7)}"
-                        )
+            try {
+                val res = gitHubRepo.pushChanges(proj, _uiState.value.commitMessage, forceIfDiverged = force)
+                res.fold(
+                    onSuccess = { sha ->
+                        val (updatedCfg, ch) = withContext(Dispatchers.IO) {
+                            gitHubRepo.readProjectConfig(proj) to gitHubRepo.computeLocalChanges(proj)
+                        }
+                        _uiState.update {
+                            it.copy(
+                                isBusy = false,
+                                commitMessage = "",
+                                projectConfig = updatedCfg,
+                                localChanges = ch,
+                                statusMessage = "Pushed commit ${sha.take(7)}"
+                            )
+                        }
+                        loadRepoDetails(cfg.owner, cfg.repo, cfg.branch)
+                    },
+                    onFailure = { err ->
+                        val isConflict = err.message?.startsWith("CONFLICT:") == true
+                        _uiState.update {
+                            it.copy(
+                                isBusy = false,
+                                conflictWarning = if (isConflict) err.message else null,
+                                statusMessage = if (!isConflict) err.message else null
+                            )
+                        }
                     }
-                    loadRepoDetails(cfg.owner, cfg.repo, cfg.branch)
-                },
-                onFailure = { err ->
-                    val isConflict = err.message?.startsWith("CONFLICT:") == true
-                    _uiState.update {
-                        it.copy(
-                            isBusy = false,
-                            conflictWarning = if (isConflict) err.message else null,
-                            statusMessage = if (!isConflict) err.message else null
-                        )
-                    }
-                }
-            )
+                )
+            } finally {
+                _uiState.update { it.copy(isBusy = false) }
+                StudioDiagnostics.finishJob("git_push")
+            }
         }
     }
 
     fun addBuildWorkflow() {
         val proj = _uiState.value.activeProject ?: return
         viewModelScope.launch {
-            val path = gitHubRepo.writeWorkflowFileToProject(proj)
+            val path = withContext(Dispatchers.IO) { gitHubRepo.writeWorkflowFileToProject(proj) }
             refreshLocalChanges()
             _uiState.update {
                 it.copy(
@@ -321,42 +420,53 @@ class GitViewModel @Inject constructor(
     fun triggerBuildApk() {
         val cfg = _uiState.value.projectConfig ?: return
         viewModelScope.launch {
+            StudioDiagnostics.trackJob("git_trigger_build")
             _uiState.update { it.copy(isBusy = true, failureLogs = null, activeRunArtifacts = emptyList()) }
-            val res = gitHubRepo.dispatchBuildWorkflow(cfg.owner, cfg.repo, cfg.branch)
-            res.fold(
-                onSuccess = {
-                    _uiState.update { it.copy(isBusy = false, statusMessage = "Build dispatched on ${cfg.branch}") }
-                    startPollingBuilds(cfg.owner, cfg.repo, cfg.branch)
-                },
-                onFailure = { err ->
-                    _uiState.update { it.copy(isBusy = false, statusMessage = err.message) }
-                }
-            )
+            try {
+                val res = gitHubRepo.dispatchBuildWorkflow(cfg.owner, cfg.repo, cfg.branch)
+                res.fold(
+                    onSuccess = {
+                        _uiState.update { it.copy(isBusy = false, statusMessage = "Build dispatched on ${cfg.branch}") }
+                        startPollingBuilds(cfg.owner, cfg.repo, cfg.branch)
+                    },
+                    onFailure = { err ->
+                        _uiState.update { it.copy(isBusy = false, statusMessage = err.message) }
+                    }
+                )
+            } finally {
+                _uiState.update { it.copy(isBusy = false) }
+                StudioDiagnostics.finishJob("git_trigger_build")
+            }
         }
     }
 
     private fun startPollingBuilds(owner: String, repo: String, branch: String) {
         pollJob?.cancel()
         pollJob = viewModelScope.launch {
+            StudioDiagnostics.trackJob("git_poll_build")
             _uiState.update { it.copy(isPollingBuild = true) }
-            repeat(60) {
-                delay(5000)
-                val runs = gitHubRepo.listWorkflowRuns(owner, repo, branch).getOrDefault(emptyList())
-                _uiState.update { it.copy(workflowRuns = runs) }
-                val latest = runs.firstOrNull()
-                if (latest != null && latest.status == "completed") {
-                    _uiState.update { it.copy(isPollingBuild = false) }
-                    if (latest.conclusion == "success") {
-                        val arts = gitHubRepo.listRunArtifacts(owner, repo, latest.id).getOrDefault(emptyList())
-                        _uiState.update { it.copy(activeRunArtifacts = arts) }
-                    } else {
-                        val logs = gitHubRepo.fetchRunLogsSummary(owner, repo, latest.id).getOrNull()
-                        _uiState.update { it.copy(failureLogs = logs) }
+            try {
+                repeat(60) {
+                    delay(5000)
+                    val runs = gitHubRepo.listWorkflowRuns(owner, repo, branch).getOrDefault(emptyList())
+                    _uiState.update { it.copy(workflowRuns = runs) }
+                    val latest = runs.firstOrNull()
+                    if (latest != null && latest.status == "completed") {
+                        _uiState.update { it.copy(isPollingBuild = false) }
+                        if (latest.conclusion == "success") {
+                            val arts = gitHubRepo.listRunArtifacts(owner, repo, latest.id).getOrDefault(emptyList())
+                            _uiState.update { it.copy(activeRunArtifacts = arts) }
+                        } else {
+                            val logs = gitHubRepo.fetchRunLogsSummary(owner, repo, latest.id).getOrNull()
+                            _uiState.update { it.copy(failureLogs = logs) }
+                        }
+                        return@launch
                     }
-                    return@launch
                 }
+            } finally {
+                _uiState.update { it.copy(isPollingBuild = false) }
+                StudioDiagnostics.finishJob("git_poll_build")
             }
-            _uiState.update { it.copy(isPollingBuild = false) }
         }
     }
 
@@ -376,18 +486,24 @@ class GitViewModel @Inject constructor(
     fun downloadApkArtifact(artifact: WorkflowArtifactInfo, onPromptInstall: (Intent) -> Unit) {
         val cfg = _uiState.value.projectConfig ?: return
         viewModelScope.launch {
+            StudioDiagnostics.trackJob("git_download_apk")
             _uiState.update { it.copy(isBusy = true) }
-            val res = gitHubRepo.downloadAndExtractApkArtifact(cfg.owner, cfg.repo, artifact.id)
-            _uiState.update { it.copy(isBusy = false) }
-            res.fold(
-                onSuccess = { apk ->
-                    _uiState.update { it.copy(downloadedApkFile = apk, statusMessage = "Downloaded ${apk.name}") }
-                    onPromptInstall(gitHubRepo.buildApkInstallIntent(apk))
-                },
-                onFailure = { err ->
-                    _uiState.update { it.copy(statusMessage = err.message) }
-                }
-            )
+            try {
+                val res = gitHubRepo.downloadAndExtractApkArtifact(cfg.owner, cfg.repo, artifact.id)
+                _uiState.update { it.copy(isBusy = false) }
+                res.fold(
+                    onSuccess = { apk ->
+                        _uiState.update { it.copy(downloadedApkFile = apk, statusMessage = "Downloaded ${apk.name}") }
+                        onPromptInstall(gitHubRepo.buildApkInstallIntent(apk))
+                    },
+                    onFailure = { err ->
+                        _uiState.update { it.copy(statusMessage = err.message) }
+                    }
+                )
+            } finally {
+                _uiState.update { it.copy(isBusy = false) }
+                StudioDiagnostics.finishJob("git_download_apk")
+            }
         }
     }
 
@@ -398,4 +514,14 @@ class GitViewModel @Inject constructor(
     }
 
     fun clearStatus() = _uiState.update { it.copy(statusMessage = null) }
+
+    override fun onCleared() {
+        pollJob?.cancel()
+        devicePollJob?.cancel()
+        repoDetailsJob?.cancel()
+        localChangesJob?.cancel()
+        StudioDiagnostics.uiResetHandlers.remove("git")
+        StudioDiagnostics.workerRestartHandlers.remove("git")
+        super.onCleared()
+    }
 }
